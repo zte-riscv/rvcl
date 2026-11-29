@@ -25,7 +25,8 @@
  *     right, then divided once by norm_size (biased);
  *   - write-back: sm = scale / sqrt(var + eps) is one division per element
  *     (never a reciprocal times the value), and y = sm * (x - mean) + shift
- *     is one fused multiply-add.
+ *     is one fused multiply-add: fmaf(sm, dev, sh), the product sm*dev
+ *     fused with the + shift addend and rounded once.
  * The RVV path streams the row through vfredosum, whose reduction is
  * ordered, so chaining the chunks of a row through one accumulator scalar
  * reproduces the scalar left-to-right sum bit for bit; vfredusum (the
@@ -198,22 +199,30 @@ static vfloat32m2_t ln_load_f32v(const uint8_t *p, int kind, long vl) {
 /* Ordered sum of one row: the row is streamed in VL-sized strips and each
  * strip's vfredosum folds into the running scalar, so the accumulation is
  * the plain left-to-right sum of the samples (vfredosum is the ordered
- * form; vfredusum would allow a tree reduction and is not used). When
- * do_var is set the samples are first centered on mean and squared without
- * fusion, mirroring ln_square. */
-static float ln_sum_rvv(const uint8_t *src, int64_t n, size_t elt, int kind,
-        float mean, int do_var) {
+ * form; vfredusum would allow a tree reduction and is not used). */
+static float ln_sum_rvv(const uint8_t *src, int64_t n, size_t elt, int kind) {
     vfloat32m1_t acc = __riscv_vfmv_v_f_f32m1(0.0f, 1);
     for (int64_t c = 0; c < n;) {
         const long vl = __riscv_vsetvl_e32m2((size_t)(n - c));
         const vfloat32m2_t v = ln_load_f32v(src + (size_t)c * elt, kind, vl);
-        vfloat32m2_t term = v;
-        if (do_var) {
-            const vfloat32m2_t dev
-                    = __riscv_vfsub_vf_f32m2(v, mean, (size_t)vl);
-            term = __riscv_vfmul_vv_f32m2(dev, dev, (size_t)vl);
-        }
-        acc = __riscv_vfredosum_vs_f32m2_f32m1(term, acc, (size_t)vl);
+        acc = __riscv_vfredosum_vs_f32m2_f32m1(v, acc, (size_t)vl);
+        c += (int64_t)vl;
+    }
+    return __riscv_vfmv_f_s_f32m1_f32(acc);
+}
+
+/* Ordered centered sum of squares: the samples are first centered on mean
+ * and squared without fusion (vfmul), mirroring ln_square, then folded with
+ * the same ordered vfredosum, so the result matches the scalar pass. */
+static float ln_ssq_rvv(
+        const uint8_t *src, int64_t n, size_t elt, int kind, float mean) {
+    vfloat32m1_t acc = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (int64_t c = 0; c < n;) {
+        const long vl = __riscv_vsetvl_e32m2((size_t)(n - c));
+        const vfloat32m2_t v = ln_load_f32v(src + (size_t)c * elt, kind, vl);
+        const vfloat32m2_t dev = __riscv_vfsub_vf_f32m2(v, mean, (size_t)vl);
+        const vfloat32m2_t sq = __riscv_vfmul_vv_f32m2(dev, dev, (size_t)vl);
+        acc = __riscv_vfredosum_vs_f32m2_f32m1(sq, acc, (size_t)vl);
         c += (int64_t)vl;
     }
     return __riscv_vfmv_f_s_f32m1_f32(acc);
@@ -221,13 +230,15 @@ static float ln_sum_rvv(const uint8_t *src, int64_t n, size_t elt, int kind,
 
 /* One row: the two reduction passes above, then the element-wise write-back
  * with vfdiv for the scale division (one division per element, never a
- * reciprocal times the value) and vfmacc for the fused update. */
+ * reciprocal times the value) and vfmacc for the fused update, which fuses
+ * sm*dev and adds sh (the same fmaf(sm, dev, sh) grouping as the scalar
+ * path and golden). */
 static void ln_row_rvv(const rvcl_layer_norm_desc_t *d, int kind, size_t elt,
         const uint8_t *src, const float *scale, const float *shift,
         float *dst) {
     const int64_t n = d->norm_size;
-    const float mean = ln_sum_rvv(src, n, elt, kind, 0.0f, 0) / (float)n;
-    const float var = ln_sum_rvv(src, n, elt, kind, mean, 1) / (float)n;
+    const float mean = ln_sum_rvv(src, n, elt, kind) / (float)n;
+    const float var = ln_ssq_rvv(src, n, elt, kind, mean) / (float)n;
     const float sqrt_var = sqrtf(var + d->eps);
     const float inv_sqrt = 1.0f / sqrt_var;
 
@@ -245,6 +256,9 @@ static void ln_row_rvv(const rvcl_layer_norm_desc_t *d, int kind, size_t elt,
         const vfloat32m2_t vsh = d->use_shift
                 ? __riscv_vle32_v_f32m2(shift + c, avl)
                 : __riscv_vfmv_v_f_f32m2(0.0f, avl);
+        /* vfmacc fuses vsm*dev and adds vsh: the same fmaf(sm, dev, sh)
+         * grouping as the scalar path and golden, so the single rounding
+         * agrees bit for bit. */
         const vfloat32m2_t vy = __riscv_vfmacc_vv_f32m2(vsh, vsm, dev, avl);
         __riscv_vse32_v_f32m2(dst + c, vy, avl);
         c += (int64_t)vl;
@@ -389,8 +403,8 @@ template <rvcl_dtype_t DT>
 static rvcl_status_t create_layer_norm(
         rvcl_kernel_t **out, const rvcl_kernel_desc_t *desc) {
 #if defined(__riscv_vector)
-    /* The vector build keeps the portable executor compiled as the scalar
-     * reference of this file; naming it here keeps that use visible. */
+    /* The vector build keeps the portable executor compiled as the in-file
+     * scalar reference; naming it here keeps that use visible. */
     (void)ln_rows_scalar;
     return make_layer_norm_kernel(
             out, desc, layer_norm_vtable<DT>(), ln_conv<DT>(), ln_rows_rvv);
