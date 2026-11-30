@@ -316,11 +316,47 @@ endif()
 # binds the C fallback and the instruction path is unreachable.
 # ime_gemm_f16.cpp hosts the instruction path itself. An empty knob (the
 # default) leaves both at the global -march, which is how the no-vector
-# baseline build keeps the instruction path out.
+# baseline build keeps the instruction path out. A non-empty knob must name
+# a vector -march and a toolchain whose assembler knows the matrix
+# instruction: GNU binutils >= 2.47 (xsmtvdotii), or a vendor-patched
+# assembler. Configure rejects a knob that cannot assemble it.
 if(RVCL_ENABLE_IME AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
     set(RVCL_IME_MARCH "" CACHE STRING
-        "Vector -march override for the IME backend files")
+        "Vector -march override for the IME backend files (rv64gcv*; the \
+assembler must accept the matrix instruction, GNU binutils >= 2.47 or a \
+vendor-patched toolchain)")
     if(RVCL_IME_MARCH)
+        # The instruction path is inline assembly, so the assembler (not the
+        # compiler's option table) decides whether the build works. Fail here
+        # with the toolchain requirement instead of an opaque assembler error.
+        include(CheckCXXSourceCompiles)
+        # Drop a cached verdict from an earlier knob value: the check is
+        # cheap and must always describe the current march.
+        unset(RVCL_IME_ASM_SUPPORTED CACHE)
+        set(CMAKE_REQUIRED_FLAGS "-march=${RVCL_IME_MARCH}")
+        # Semicolons separate the assembly statements: the probe source must
+        # not carry escaped newlines through CMake's check-source writer. The
+        # macro guard rejects a march without the vector extension: the
+        # assembler would still accept the mnemonic through .option arch, but
+        # the backend translation units would compile the C path only.
+        check_cxx_source_compiles(
+            "int main() {
+                #ifndef __riscv_vector
+                #error IME march must select the vector extension
+                #endif
+                __asm__ volatile(\".option push; .option arch, +xsmtvdotii; \"
+                                 \"smt.vfwmadot v2, v6, v7; .option pop\"
+                                 ::: \"v2\", \"v3\", \"v6\", \"v7\");
+                return 0;
+            }" RVCL_IME_ASM_SUPPORTED)
+        unset(CMAKE_REQUIRED_FLAGS)
+        if(NOT RVCL_IME_ASM_SUPPORTED)
+            message(FATAL_ERROR "RVCL_IME_MARCH='${RVCL_IME_MARCH}' does "
+                "not build the IME instruction path: use a vector -march and "
+                "a toolchain whose assembler accepts xsmtvdotii (GNU binutils "
+                ">= 2.47 or a vendor-patched one), or leave RVCL_IME_MARCH "
+                "empty for the portable C path only")
+        endif()
         set_source_files_properties(
             src/backends/ime/ime_backend.cpp
             src/backends/ime/ime_gemm_f16.cpp

@@ -134,17 +134,21 @@ int ime_instruction_path_available(void);
  * Idempotent: called pre-main and again from library init, so the probe is
  * in place before the first capability query whichever initialization
  * path runs; a registration after the window closes returns
- * RVCL_ERROR_ALREADY_INITIALIZED. A build without the probe (non-RISC-V)
+ * RVCL_ERROR_ALREADY_INITIALIZED. The probe trials the matrix instruction
+ * on every CPU of the affinity mask, so a build without the instruction
+ * path (non-RISC-V, non-Linux, or non-vector) registers nothing and
  * returns RVCL_SUCCESS. */
 rvcl_status_t ime_register_capability_probe(void);
 
 /* ------------------------------------------------------- registration
- * rvcl_ime_register() registers the hardware-bound entry on RISC-V
- * builds (the entry is registered in every IME build; availability is
- * decided by the run-time feature filter). rvcl_ime_register_portable()
- * registers the portable C entry on non-RISC-V builds. Each is a no-op
- * where its entry does not belong. init.cpp calls both before the RVV
- * registration so equal-cost ties resolve to the more specialized entry. */
+ * rvcl_ime_register() registers the hardware-bound entry on builds where
+ * the instruction path compiles (vector builds; availability is decided by
+ * the run-time feature filter). rvcl_ime_register_portable() registers the
+ * portable C entry on builds without it (non-RISC-V and non-vector RISC-V),
+ * so the backend's featureless f16 entry exists wherever the backend is
+ * compiled. Each is a no-op where its entry does not belong. init.cpp calls
+ * both before the RVV registration so equal-cost ties resolve to the more
+ * specialized entry. */
 rvcl_status_t rvcl_ime_register(void);
 rvcl_status_t rvcl_ime_register_portable(void);
 

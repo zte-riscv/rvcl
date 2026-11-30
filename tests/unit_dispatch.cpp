@@ -1852,6 +1852,59 @@ static void tc20_cost_scoring(void) {
             "neutral shape baseline is stable across request sizes");
     CHECK(rvcl_cost_matmul_reference(&other, &cap128) == ref,
             "neutral reference baseline is stable across request sizes");
+
+    /* IME shape gate: with the extension reported, the matrix category
+     * ties or beats the vector category when the request fills at least
+     * one output tile with a full reduction, ragged and GEMV-shaped
+     * (m = 1) requests included. */
+    rvcl_capability_t cap_ime = make_snapshot(1, 1, 1024);
+    cap_ime.features[cap_ime.num_features].id = RVCL_FEATURE_FP16;
+    cap_ime.features[cap_ime.num_features].value = 1;
+    cap_ime.num_features++;
+    cap_ime.features[cap_ime.num_features].id = RVCL_FEATURE_IME;
+    cap_ime.features[cap_ime.num_features].value = 1;
+    cap_ime.num_features++;
+
+    static const int64_t ime_kept[][3] = {{64, 64, 64}, {8, 8, 8}, {7, 64, 64},
+            {64, 7, 64}, {1, 4096, 4096}, {4096, 4096, 7}, {64, 64, 4},
+            {64, 64, 7}, {8, 8, 4}};
+    for (size_t i = 0; i < sizeof(ime_kept) / sizeof(ime_kept[0]); i++) {
+        rvcl_op_desc_t kept;
+        memset(&kept, 0, sizeof(kept));
+        kept.matmul = make_request(ime_kept[i][0], ime_kept[i][1],
+                ime_kept[i][2], RVCL_DTYPE_FP16, RVCL_DTYPE_FP16,
+                RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                "shape %lldx%lldx%lld keeps matrix at rvv cost or better",
+                (long long)ime_kept[i][0], (long long)ime_kept[i][1],
+                (long long)ime_kept[i][2]);
+        CHECK(rvcl_cost_matmul_ime(&kept, &cap_ime)
+                        <= rvcl_cost_matmul_rvv(&kept, &cap_ime),
+                msg);
+    }
+
+    /* Padding-dominant requests sort the matrix category one step behind
+     * RVV: a reduction shorter than one tile, or both output dimensions
+     * below it. */
+    static const int64_t ime_gated[][3]
+            = {{64, 64, 2}, {64, 64, 1}, {7, 7, 7}, {1, 1, 4096}};
+    for (size_t i = 0; i < sizeof(ime_gated) / sizeof(ime_gated[0]); i++) {
+        rvcl_op_desc_t gated;
+        memset(&gated, 0, sizeof(gated));
+        gated.matmul = make_request(ime_gated[i][0], ime_gated[i][1],
+                ime_gated[i][2], RVCL_DTYPE_FP16, RVCL_DTYPE_FP16,
+                RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                "padding-dominant shape %lldx%lldx%lld sorts matrix behind "
+                "rvv",
+                (long long)ime_gated[i][0], (long long)ime_gated[i][1],
+                (long long)ime_gated[i][2]);
+        CHECK(rvcl_cost_matmul_ime(&gated, &cap_ime)
+                        > rvcl_cost_matmul_rvv(&gated, &cap_ime),
+                msg);
+    }
 }
 
 /* TC-AC3-14: real-scoring contention over the built-in matmul

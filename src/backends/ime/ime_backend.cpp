@@ -35,9 +35,10 @@
  * where the host cannot execute it.
  *
  * The adapter mirrors the RVV backend: one registry entry per build flavor
- * (hardware-bound on RISC-V, portable C otherwise), one shared vtable, and a
- * factory that binds the knob-aware selector, so what dispatch runs and what
- * a kernel-only benchmark measures are the same function. */
+ * (hardware-bound when the instruction path compiles, portable C
+ * otherwise), one shared vtable, and a factory that binds the knob-aware
+ * selector, so what dispatch runs and what a kernel-only benchmark measures
+ * are the same function. */
 
 #include "ime_internal.hpp"
 #include "ime_paths.hpp"
@@ -55,54 +56,44 @@
  *
  * The floating-point matrix extension is a per-core run-time fact that the
  * generic detector cannot own: executing its instruction on a core without
- * it faults, and no compile-time macro proves every core of the affinity
- * mask carries it. The IME backend therefore registers its own capability
- * probe, invoked during the single capability build. The probe requires
- * every CPU in the process affinity mask to declare the target CPU profile
- * in its device-tree compatible property, and the vector unit to be exactly
- * the width the 8x8x8 tile geometry assumes (one fp16 tile in one register
- * and one fp32 accumulator tile in a register pair). Any read failure
- * counts as absent: capability degrades, never errors or crashes.
+ * it raises an illegal instruction fault, and no compile-time macro proves
+ * every core of the affinity mask carries it. The IME backend therefore
+ * registers its own capability probe, invoked during the single capability
+ * build.
  *
- * The probe (and its device-tree token) lives here, not in the generic
- * runtime layer, so a build without the backend carries no vendor
- * specifics and performs no sysfs I/O. */
+ * The probe answers the question that decides safety: can a hart execute
+ * the matrix instruction, and does one fp16 tile fit in one vector
+ * register? It pins the calling thread to every CPU of the process
+ * affinity mask in turn, checks the width from the vlenb CSR, and executes
+ * the instruction under SIGILL protection. A trap, a failed affinity
+ * switch or a width mismatch on any CPU counts as absent: capability
+ * degrades, never errors or crashes.
+ *
+ * The trial writes caller-saved vector registers only and touches no
+ * memory, so it needs no state saved across it. The probe lives here, not
+ * in the generic runtime layer, so a build without the backend performs no
+ * probing at all. */
 #if defined(__riscv) && defined(__linux__) && defined(__riscv_vector)
 
-#include <fcntl.h>
 #include <sched.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <unistd.h>
 
-/* Device-tree compatible token of the CPU profile carrying the
- * floating-point matrix extension. The property is a NUL-separated token
- * list; a missing or unreadable node counts as no match. */
-#define RVCL_IME_PROFILE_TOKEN "spacemit,a100"
 /* The tile geometry needs one fp16 tile (64 halves) in one vector register,
  * so the probe must pin the exact width, not a lower bound. */
 #define RVCL_IME_VLEN_BITS 1024
 
-static int ime_cpu_matches_profile(int cpu) {
-    char path[96];
-    char buf[512];
-    snprintf(path, sizeof(path),
-            "/sys/devices/system/cpu/cpu%d/of_node/compatible", cpu);
-    const int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    const ssize_t got = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (got <= 0) return 0;
-    buf[got] = '\0';
+/* The trial execution is the run-time detector: an assembler that knows the
+ * instruction is required to build this translation unit (the micro-kernel
+ * below uses it too), but only a trial on the actual hart proves the core
+ * implements it. The SIGILL handler is process-global; the probe runs on
+ * the single-threaded snapshot build, which is the supported pattern. */
+static sigjmp_buf g_ime_jmp;
 
-    const size_t toklen = strlen(RVCL_IME_PROFILE_TOKEN);
-    size_t off = 0;
-    while (off < (size_t)got) {
-        const size_t len = strnlen(buf + off, (size_t)got - off);
-        if (len == toklen
-                && memcmp(buf + off, RVCL_IME_PROFILE_TOKEN, len) == 0)
-            return 1;
-        off += len + 1;
-    }
-    return 0;
+static void ime_ill_handler(int sig) {
+    (void)sig;
+    siglongjmp(g_ime_jmp, 1);
 }
 
 /* VLEN in bits from the vlenb CSR. Safe here: the probe is only compiled
@@ -116,21 +107,82 @@ static int ime_read_vlenb_bits(uint32_t *bits) {
     return 1;
 }
 
-static rvcl_status_t ime_capability_probe(rvcl_capability_t *cap) {
-    cpu_set_t set;
-    if (sched_getaffinity(0, sizeof(set), &set) != 0) return RVCL_SUCCESS;
-    if (CPU_COUNT(&set) == 0) return RVCL_SUCCESS;
-    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
-        if (!CPU_ISSET(cpu, &set)) continue;
-        if (!ime_cpu_matches_profile(cpu)) return RVCL_SUCCESS;
+/* Executes the matrix instruction once on the current hart under SIGILL
+ * protection. All three operands are zeroed in place, so the trial touches
+ * no memory and leaves no data behind; v2/v3/v6/v7 are caller-saved in the
+ * vector calling convention, so clobbering them across this call is legal.
+ * The vtype write is caller-saved too. */
+static int ime_hart_executes_instruction(void) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = ime_ill_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGILL, &sa, &old) != 0) return 0;
+    volatile int ok = 0;
+    if (sigsetjmp(g_ime_jmp, 1) == 0) {
+        __asm__ volatile(
+                ".option push\n"
+                ".option arch, +xsmtvdotii\n"
+                /* vl goes to a GPR: discarding it while taking the AVL
+                 * from x0 is not a universally accepted encoding, and the
+                 * micro-kernel uses the same safe form. */
+                "vsetvli t0, zero, e16, m1, ta, ma\n"
+                "vmv.v.i v2, 0\n"
+                "vmv.v.i v3, 0\n"
+                "vmv.v.i v6, 0\n"
+                "vmv.v.i v7, 0\n"
+                "smt.vfwmadot v2, v6, v7\n"
+                ".option pop\n"
+                :
+                :
+                : "v2", "v3", "v6", "v7", "t0");
+        ok = 1;
     }
-    uint32_t bits;
-    if (!ime_read_vlenb_bits(&bits) || bits != RVCL_IME_VLEN_BITS)
-        return RVCL_SUCCESS;
+    (void)sigaction(SIGILL, &old, NULL);
+    return ok;
+}
 
-    /* The floating-point matrix path proves FP16 and the vector width:
-     * record the extension, imply FP16, and upgrade the RVV width if the
-     * generic detector left it at the present-but-unknown value. */
+/* Restricts the calling thread to cpu and waits until the migration has
+ * landed; the affinity call alone does not tell when the thread actually
+ * runs there. */
+static int ime_pin_to(int cpu) {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    if (sched_setaffinity(0, sizeof(one), &one) != 0) return 0;
+    for (int i = 0; i < 64; i++) {
+        if (sched_getcpu() == cpu) return 1;
+        sched_yield();
+    }
+    return 0;
+}
+
+/* Runs the width check and the instruction trial on every CPU of the
+ * affinity mask, restoring the original mask on every exit path. */
+static int ime_all_harts_support_instruction(void) {
+    cpu_set_t orig;
+    if (sched_getaffinity(0, sizeof(orig), &orig) != 0) return 0;
+    if (CPU_COUNT(&orig) == 0) return 0;
+    int all = 1;
+    for (int cpu = 0; cpu < CPU_SETSIZE && all; cpu++) {
+        if (!CPU_ISSET(cpu, &orig)) continue;
+        uint32_t bits = 0;
+        if (!ime_pin_to(cpu) || !ime_read_vlenb_bits(&bits)
+                || bits != RVCL_IME_VLEN_BITS
+                || !ime_hart_executes_instruction())
+            all = 0;
+        if (sched_setaffinity(0, sizeof(orig), &orig) != 0) all = 0;
+    }
+    return all;
+}
+
+static rvcl_status_t ime_capability_probe(rvcl_capability_t *cap) {
+    if (!ime_all_harts_support_instruction()) return RVCL_SUCCESS;
+
+    const uint32_t bits = RVCL_IME_VLEN_BITS;
+    /* The executed instruction proves FP16 and the vector width: record
+     * the extension, imply FP16, and upgrade the RVV width if the generic
+     * detector left it at the present-but-unknown value. */
     rvcl_capability_add_feature(cap, RVCL_FEATURE_IME);
     rvcl_capability_add_feature(cap, RVCL_FEATURE_FP16);
     for (int i = 0; i < cap->num_features; i++) {
@@ -334,21 +386,30 @@ static rvcl_status_t make_ime_kernel(
  * cannot run. The selector's auto policy binds the instruction path when
  * the host allows it and the portable C path otherwise; a forced-but-
  * unavailable path returns NULL and the creation fails loudly. */
-static rvcl_status_t create_ime(
+#if defined(__riscv_vector)
+static rvcl_status_t create_ime_hardware(
         rvcl_kernel_t **out, const rvcl_kernel_desc_t *desc) {
-#if defined(__riscv)
     if (!rvcl_capability_has(rvcl_get_capability(), RVCL_FEATURE_IME))
         return RVCL_UNSUPPORTED;
-#endif
     ime_gemm_fn gemm = ime_pick_gemm_f16();
     if (!gemm) return RVCL_UNSUPPORTED; /* the selector already explained */
     return make_ime_kernel(out, desc, gemm);
 }
+#else
+/* The portable entry carries no feature requirement: it is the f16 path of
+ * a build without the instruction path, so the factory must not repeat the
+ * hardware gate. */
+static rvcl_status_t create_ime_portable(
+        rvcl_kernel_t **out, const rvcl_kernel_desc_t *desc) {
+    return make_ime_kernel(out, desc, ime_gemm_f16_c);
+}
+#endif
 
 /* ---------------------------------------------------------- registration */
 
 static rvcl_status_t register_ime(const char *name, rvcl_vlen_tier_t tier,
-        rvcl_feature_id_t f0, rvcl_feature_id_t f1) {
+        rvcl_feature_id_t f0, rvcl_feature_id_t f1,
+        rvcl_kernel_create_fn create) {
     rvcl_kernel_desc_t d;
     memset(&d, 0, sizeof(d));
     snprintf(d.name, RVCL_KERNEL_NAME_MAX, "%s", name);
@@ -375,24 +436,24 @@ static rvcl_status_t register_ime(const char *name, rvcl_vlen_tier_t tier,
     d.alignment_c = 4;
     d.vlen_tier = tier;
     d.cost_fn = rvcl_cost_matmul_ime;
-    return rvcl_register_kernel(&d, create_ime);
+    return rvcl_register_kernel(&d, create);
 }
 
 __attribute__((visibility("default"))) rvcl_status_t rvcl_ime_register(void) {
-#if defined(__riscv)
+#if defined(__riscv_vector)
     return register_ime("rvcl_matmul_f16_ime_1024", RVCL_VLEN_TIER_1024,
-            RVCL_FEATURE_IME, RVCL_FEATURE_FP16);
+            RVCL_FEATURE_IME, RVCL_FEATURE_FP16, create_ime_hardware);
 #else
-    return RVCL_SUCCESS; /* non-RISC-V builds register the portable entry */
+    return RVCL_SUCCESS; /* builds without the instruction path own no entry */
 #endif
 }
 
 __attribute__((visibility("default"))) rvcl_status_t rvcl_ime_register_portable(
         void) {
-#if defined(__riscv)
-    return RVCL_SUCCESS; /* RISC-V builds register the hardware-bound entry */
+#if defined(__riscv_vector)
+    return RVCL_SUCCESS; /* vector builds register the hardware-bound entry */
 #else
     return register_ime("rvcl_matmul_f16_ime_c", RVCL_VLEN_TIER_ANY,
-            RVCL_FEATURE_NONE, RVCL_FEATURE_NONE);
+            RVCL_FEATURE_NONE, RVCL_FEATURE_NONE, create_ime_portable);
 #endif
 }

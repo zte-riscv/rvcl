@@ -54,7 +54,13 @@ RVCL_API uint64_t rvcl_cost_matmul_rvv(
  * more specialized kernel wins outright or ties and is resolved by
  * registration order (IME registers first). Off such a host it scores
  * one step above the RVV category, which keeps the portable IME entry
- * behind the RVV entry so the existing selection is unchanged. The shape
+ * behind the RVV entry so the existing selection is unchanged. A reduction
+ * that pads the K work at least 4x (k <= 2 of a tile) over a small output
+ * (at most 64 tiles), or an output that fills no tile at all (both m and n
+ * below the tile), also scores one step above RVV: there the matrix kernel
+ * pads the reduction or spends a whole tile on a sliver, work the vector
+ * kernel does not pay and a small output cannot amortize. Larger and
+ * merely ragged requests keep the matrix entry. Above the gate the shape
  * heuristic uses the kernel's preferred tile.
  */
 RVCL_API uint64_t rvcl_cost_matmul_ime(

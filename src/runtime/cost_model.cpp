@@ -58,6 +58,10 @@ enum {
  * see the same 8x8x8 grid the kernel tiles over. */
 enum { RVCL_COST_IME_TILE = 8 };
 
+/* Output tile count up to which a short reduction cannot amortize the K
+ * padding; beyond it, the matrix throughput covers the padding. */
+enum { RVCL_COST_IME_GATE_TILES = 64 };
+
 /* Fixed-point scale: 256 represents a 1.0x multiplier. */
 enum { RVCL_COST_FP = 256 };
 
@@ -132,19 +136,38 @@ RVCL_API uint64_t rvcl_cost_matmul_ime(
         return rvv == UINT64_MAX ? rvv : rvv + 1;
     }
     const rvcl_matmul_desc_t *d = &desc->matmul;
+    /* Shape gate against padding the vector kernel does not pay. A
+     * reduction that pads the K work at least 4x (k <= 2 of an 8-wide
+     * tile) outweighs the matrix throughput while the output spans at
+     * most 64 tiles, so that combination sorts the category one step
+     * behind RVV. An output whose both dimensions are below one tile
+     * cannot fill even a single output tile and sorts behind RVV as well.
+     * Other ragged requests (a GEMV-shaped m = 1 with a long reduction
+     * included) keep the matrix entry. */
+    const int64_t mt
+            = d->m / RVCL_COST_IME_TILE + (d->m % RVCL_COST_IME_TILE != 0);
+    const int64_t nt
+            = d->n / RVCL_COST_IME_TILE + (d->n % RVCL_COST_IME_TILE != 0);
+    const bool padded_reduction = 4 * d->k <= RVCL_COST_IME_TILE;
+    const bool short_reduction
+            = padded_reduction && mt <= RVCL_COST_IME_GATE_TILES / nt;
+    if (short_reduction
+            || (d->m < RVCL_COST_IME_TILE && d->n < RVCL_COST_IME_TILE))
+        return rvv == UINT64_MAX ? rvv : rvv + 1;
     const uint64_t shape = shape_factor(
             d, RVCL_COST_IME_TILE, RVCL_COST_IME_TILE, RVCL_COST_IME_TILE);
     const uint64_t gain = vlen_tier_gain(cap);
     /* Sub-unit fixed point: 1024 units = one score step, so a partial tail
      * tile would stay visible before the clamp below. At the current
-     * coefficients this rounds to the RVV score for every shape, i.e. the
-     * two categories tie; the shape term is kept so a future measured
-     * coefficient can make it bite without changing this interface.
+     * coefficients this rounds to the RVV score for every shape that
+     * passes the gate, i.e. the two categories tie; the shape term is kept
+     * so a future measured coefficient can make it bite without changing
+     * this interface.
      *
      * Never above the RVV category: on a host that reports the extension
-     * the matrix entry is the intended f16 selection (it wins the tie by
-     * registration order), so its score must not sort it behind the
-     * vector entry. */
+     * the matrix entry is the intended f16 selection for shapes the gate
+     * admits (it wins the tie by registration order), so its score must
+     * not sort it behind the vector entry. */
     const uint64_t units = (RVCL_COST_ELEM_MATMUL_IME * shape * gain * 1024)
             / ((uint64_t)RVCL_COST_FP * RVCL_COST_FP);
     const uint64_t rounded = (units + 1023) / 1024;
