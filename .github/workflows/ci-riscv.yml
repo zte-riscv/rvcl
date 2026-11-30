@@ -194,11 +194,12 @@ jobs:
   # defaults to a non-vector -march and its binutils predates the
   # xsmtvdotii extension, so this job supplies both: a vector march through
   # RVCL_IME_MARCH and a binutils release whose assembler knows the
-  # instruction. Only the assembler is staged, and its directory is put
-  # first on PATH — the driver resolves `as` through PATH, not -B — so gcc
-  # keeps the distro linker. The kernels cannot run here — the host has no
-  # matrix unit — but the inline assembly, the capability probe and the
-  # instruction micro-kernel are compiled and linked by CI.
+  # instruction. Only the assembler is staged, and the cross driver
+  # resolves `as` through the sysroot path /usr/riscv64-linux-gnu/bin/as
+  # (ignoring PATH and -B), so that link is repointed at the staged
+  # assembler; gcc keeps the distro linker. The kernels cannot run here —
+  # the host has no matrix unit — but the inline assembly, the capability
+  # probe and the instruction micro-kernel are compiled and linked by CI.
   ime-compile:
     name: cross / ime instruction path (compile-only)
     runs-on: ubuntu-24.04
@@ -244,9 +245,18 @@ jobs:
           PREFIX: ${{ github.workspace }}/.ci-binutils/prefix
           STAGE: ${{ github.workspace }}/.ci-binutils/stage
 
+      # /usr/riscv64-linux-gnu/bin/as is the sysroot-relative path the cross
+      # driver executes; PATH and -B do not affect it. Repointing the link
+      # is enough and leaves the distro binary untouched.
+      - name: Select the IME assembler
+        run: |
+          sudo ln --symbolic --force --no-dereference \
+            "${{ github.workspace }}/.ci-binutils/stage/bin/riscv64-linux-gnu-as" \
+            /usr/riscv64-linux-gnu/bin/as
+          /usr/riscv64-linux-gnu/bin/as --version | head -1
+
       - name: Configure rvcl
         run: |
-          export PATH="${{ github.workspace }}/.ci-binutils/stage/bin:${PATH}"
           source ${{ github.workspace }}/.github/automation/riscv/common.sh
           cmake -B build -S . -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -261,9 +271,7 @@ jobs:
           GCC_VERSION: ${{ fromJson(steps.get-versions.outputs.output).dependencies.gcc }}
 
       - name: Build rvcl
-        run: |
-          export PATH="${{ github.workspace }}/.ci-binutils/stage/bin:${PATH}"
-          cmake --build build --parallel "$(nproc)"
+        run: cmake --build build --parallel "$(nproc)"
 
       # Guard against the path silently compiling out: the instruction
       # micro-kernel is an exported symbol of the shared library.
