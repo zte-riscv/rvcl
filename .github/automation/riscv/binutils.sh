@@ -64,7 +64,9 @@ mkdir -p "${WORK_DIR}/build"
     make install-gas
 )
 
+# Copy rather than symlink: the stage is cached and restored into a
+# possibly different workspace path than the one it was built in.
 mkdir -p "${STAGE}/bin"
-ln --symbolic --force \
-    "${PREFIX}/bin/riscv64-linux-gnu-as" "${STAGE}/bin/riscv64-linux-gnu-as"
+install -m 0755 "${PREFIX}/bin/riscv64-linux-gnu-as" \
+    "${STAGE}/bin/riscv64-linux-gnu-as"
 "${STAGE}/bin/riscv64-linux-gnu-as" --version | head -1

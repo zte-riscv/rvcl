@@ -30,7 +30,11 @@ fi
 
 # Cross-compilation mode: gcc version comes from ci.json via the workflow.
 export CXX="riscv64-linux-gnu-g++-${GCC_VERSION:?GCC_VERSION must be set (ci.json)}"
-export CMAKE_TOOLCHAIN_FILE="$(dirname "$(readlink -f "$0")")/../../../cmake/toolchains/riscv64.cmake"
+# Resolve against this file, not the caller: the workflows source this
+# script directly, so $0 is the workflow's step script, not this path.
+_COMMON_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+export CMAKE_TOOLCHAIN_FILE="${_COMMON_DIR}/../../../cmake/toolchains/riscv64.cmake"
+unset _COMMON_DIR
 
 echo "Cross-compilation mode for RISC-V"
 echo "CXX: ${CXX}"
