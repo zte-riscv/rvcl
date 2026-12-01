@@ -64,8 +64,10 @@
  * The probe answers the question that decides safety: can a hart execute
  * the matrix instruction, and does one fp16 tile fit in one vector
  * register? It pins the calling thread to every CPU of the process
- * affinity mask in turn, checks the width from the vlenb CSR, and executes
- * the instruction under SIGILL protection. A trap, a failed affinity
+ * affinity mask in turn, executes the instruction under SIGILL protection,
+ * then checks the width from the vlenb CSR. The trial comes first: a hart
+ * without the V extension traps inside the guard and never reaches the CSR
+ * read, which would fault there unguarded. A trap, a failed affinity
  * switch or a width mismatch on any CPU counts as absent: capability
  * degrades, never errors or crashes.
  *
@@ -96,9 +98,11 @@ static void ime_ill_handler(int sig) {
     siglongjmp(g_ime_jmp, 1);
 }
 
-/* VLEN in bits from the vlenb CSR. Safe here: the probe is only compiled
- * where V is confirmed at compile time. A nonsense reading (vlenb is a
- * power of two, at most VLEN 65536 bits) counts as absent. */
+/* VLEN in bits from the vlenb CSR. The probe calls this only after the
+ * guarded trial ran on the same hart, which proves V is present; reading a
+ * vector CSR any earlier would fault unguarded on a hart without V. A
+ * nonsense reading (vlenb is a power of two, at most VLEN 65536 bits)
+ * counts as absent. */
 static int ime_read_vlenb_bits(uint32_t *bits) {
     unsigned long vlenb;
     __asm__ volatile("csrr %0, vlenb" : "=r"(vlenb));
@@ -157,7 +161,7 @@ static int ime_pin_to(int cpu) {
     return 0;
 }
 
-/* Runs the width check and the instruction trial on every CPU of the
+/* Runs the instruction trial and the width check on every CPU of the
  * affinity mask, restoring the original mask on every exit path. */
 static int ime_all_harts_support_instruction(void) {
     cpu_set_t orig;
@@ -167,9 +171,8 @@ static int ime_all_harts_support_instruction(void) {
     for (int cpu = 0; cpu < CPU_SETSIZE && all; cpu++) {
         if (!CPU_ISSET(cpu, &orig)) continue;
         uint32_t bits = 0;
-        if (!ime_pin_to(cpu) || !ime_read_vlenb_bits(&bits)
-                || bits != RVCL_IME_VLEN_BITS
-                || !ime_hart_executes_instruction())
+        if (!ime_pin_to(cpu) || !ime_hart_executes_instruction()
+                || !ime_read_vlenb_bits(&bits) || bits != RVCL_IME_VLEN_BITS)
             all = 0;
         if (sched_setaffinity(0, sizeof(orig), &orig) != 0) all = 0;
     }

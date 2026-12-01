@@ -1905,6 +1905,18 @@ static void tc20_cost_scoring(void) {
                         > rvcl_cost_matmul_rvv(&gated, &cap_ime),
                 msg);
     }
+
+    /* An empty output dimension has no tile to fill: it must take the
+     * gated branch instead of dividing by the zero tile count. Dispatch
+     * rejects such a request, but the score is exported and must stay
+     * defined for a direct caller. */
+    rvcl_op_desc_t empty_n;
+    memset(&empty_n, 0, sizeof(empty_n));
+    empty_n.matmul = make_request(64, 0, 2, RVCL_DTYPE_FP16, RVCL_DTYPE_FP16,
+            RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+    CHECK(rvcl_cost_matmul_ime(&empty_n, &cap_ime)
+                    > rvcl_cost_matmul_rvv(&empty_n, &cap_ime),
+            "empty n takes the gated branch without a zero-tile division");
 }
 
 /* TC-AC3-14: real-scoring contention over the built-in matmul

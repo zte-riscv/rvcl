@@ -149,8 +149,12 @@ RVCL_API uint64_t rvcl_cost_matmul_ime(
     const int64_t nt
             = d->n / RVCL_COST_IME_TILE + (d->n % RVCL_COST_IME_TILE != 0);
     const bool padded_reduction = 4 * d->k <= RVCL_COST_IME_TILE;
-    const bool short_reduction
-            = padded_reduction && mt <= RVCL_COST_IME_GATE_TILES / nt;
+    /* nt is zero for an empty n, which fills no output tile: take the
+     * gated branch and keep the tile-count division defined for direct
+     * callers of the exported score, which skip the dispatcher's
+     * positive-dimension check. */
+    const bool short_reduction = padded_reduction
+            && (nt == 0 || mt <= RVCL_COST_IME_GATE_TILES / nt);
     if (short_reduction
             || (d->m < RVCL_COST_IME_TILE && d->n < RVCL_COST_IME_TILE))
         return rvv == UINT64_MAX ? rvv : rvv + 1;
