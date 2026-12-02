@@ -190,10 +190,99 @@ jobs:
           RVCL_CI_TIER: ${{ matrix.config.tier }}
           RVCL_EXPECT_FEATURES: ${{ matrix.config.expect }}
 
+  # Compile-only tier for the IME instruction path. The distro cross gcc
+  # defaults to a non-vector -march and its binutils predates the
+  # xsmtvdotii extension, so this job supplies both: a vector march through
+  # RVCL_IME_MARCH and a binutils release whose assembler knows the
+  # instruction. Only the assembler is staged, and the cross driver
+  # resolves `as` through the sysroot path /usr/riscv64-linux-gnu/bin/as
+  # (ignoring PATH and -B), so that link is repointed at the staged
+  # assembler; gcc keeps the distro linker. The kernels cannot run here —
+  # the host has no matrix unit — but the inline assembly, the capability
+  # probe and the instruction micro-kernel are compiled and linked by CI.
+  ime-compile:
+    name: cross / ime instruction path (compile-only)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout rvcl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read version file
+        id: get-versions
+        run: |
+          content=`cat ${{ github.workspace }}/.github/automation/riscv/ci.json`
+          content="${content//[$'\t\r\n$ ']}"
+          echo "output=$content" >> $GITHUB_OUTPUT
+
+      # ImageOS is a runner-provided environment variable, not an `env`
+      # context key, so capture it into a step output for the cache key.
+      - name: Resolve runner image
+        id: image
+        run: echo "name=${ImageOS}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore IME assembler
+        id: ime-binutils
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-binutils
+          key: ime-binutils-2.47-${{ steps.image.outputs.name }}-v2
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build g++-${{ fromJson(steps.get-versions.outputs.output).dependencies.gcc }}-riscv64-linux-gnu
+
+      # binutils >= 2.47 is the first release whose assembler accepts the
+      # xsmtvdotii extension; the tarball is pinned by checksum.
+      - name: Build IME assembler
+        if: steps.ime-binutils.outputs.cache-hit != 'true'
+        run: ${{ github.workspace }}/.github/automation/riscv/binutils.sh
+        env:
+          BINUTILS_VERSION: "2.47"
+          BINUTILS_SHA256: "154ab23b60070e8f27013c22977f1129425d67d1e8acd6e13010e617811e4cff"
+          PREFIX: ${{ github.workspace }}/.ci-binutils/prefix
+          STAGE: ${{ github.workspace }}/.ci-binutils/stage
+
+      # /usr/riscv64-linux-gnu/bin/as is the sysroot-relative path the cross
+      # driver executes; PATH and -B do not affect it. Repointing the link
+      # is enough and leaves the distro binary untouched.
+      - name: Select the IME assembler
+        run: |
+          sudo ln --symbolic --force --no-dereference \
+            "${{ github.workspace }}/.ci-binutils/stage/bin/riscv64-linux-gnu-as" \
+            /usr/riscv64-linux-gnu/bin/as
+          /usr/riscv64-linux-gnu/bin/as --version | head -1
+
+      - name: Configure rvcl
+        run: |
+          source ${{ github.workspace }}/.github/automation/riscv/common.sh
+          cmake -B build -S . -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${CMAKE_TOOLCHAIN_FILE}" \
+            -DRVCL_ENABLE_IME=ON \
+            -DRVCL_IME_MARCH=rv64gcv_zvfh \
+            -DRVCL_BUILD_TESTS=OFF \
+            -DRVCL_BUILD_EXAMPLES=OFF \
+            -DRVCL_BUILD_BENCH=OFF \
+            -DRVCL_ENABLE_WERROR=ON
+        env:
+          GCC_VERSION: ${{ fromJson(steps.get-versions.outputs.output).dependencies.gcc }}
+
+      - name: Build rvcl
+        run: cmake --build build --parallel "$(nproc)"
+
+      # Guard against the path silently compiling out: the instruction
+      # micro-kernel is an exported symbol of the shared library.
+      - name: Assert instruction path is linked
+        run: |
+          nm -D --defined-only build/librvcl.so | grep -q 'ime_gemm_f16_ime'
+
   # This job adds a check named "ci-riscv" that represents overall
   # workflow status and can be used in branch rulesets.
   status:
-    needs: [build, test]
+    needs: [build, test, ime-compile]
     runs-on: ubuntu-24.04
     name: "ci-riscv"
     steps:

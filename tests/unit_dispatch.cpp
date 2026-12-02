@@ -1852,6 +1852,71 @@ static void tc20_cost_scoring(void) {
             "neutral shape baseline is stable across request sizes");
     CHECK(rvcl_cost_matmul_reference(&other, &cap128) == ref,
             "neutral reference baseline is stable across request sizes");
+
+    /* IME shape gate: with the extension reported, the matrix category
+     * ties or beats the vector category when the request fills at least
+     * one output tile with a full reduction, ragged and GEMV-shaped
+     * (m = 1) requests included. */
+    rvcl_capability_t cap_ime = make_snapshot(1, 1, 1024);
+    cap_ime.features[cap_ime.num_features].id = RVCL_FEATURE_FP16;
+    cap_ime.features[cap_ime.num_features].value = 1;
+    cap_ime.num_features++;
+    cap_ime.features[cap_ime.num_features].id = RVCL_FEATURE_IME;
+    cap_ime.features[cap_ime.num_features].value = 1;
+    cap_ime.num_features++;
+
+    static const int64_t ime_kept[][3] = {{64, 64, 64}, {8, 8, 8}, {7, 64, 64},
+            {64, 7, 64}, {1, 4096, 4096}, {4096, 4096, 7}, {64, 64, 4},
+            {64, 64, 7}, {8, 8, 4}};
+    for (size_t i = 0; i < sizeof(ime_kept) / sizeof(ime_kept[0]); i++) {
+        rvcl_op_desc_t kept;
+        memset(&kept, 0, sizeof(kept));
+        kept.matmul = make_request(ime_kept[i][0], ime_kept[i][1],
+                ime_kept[i][2], RVCL_DTYPE_FP16, RVCL_DTYPE_FP16,
+                RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                "shape %lldx%lldx%lld keeps matrix at rvv cost or better",
+                (long long)ime_kept[i][0], (long long)ime_kept[i][1],
+                (long long)ime_kept[i][2]);
+        CHECK(rvcl_cost_matmul_ime(&kept, &cap_ime)
+                        <= rvcl_cost_matmul_rvv(&kept, &cap_ime),
+                msg);
+    }
+
+    /* Padding-dominant requests sort the matrix category one step behind
+     * RVV: a reduction shorter than one tile, or both output dimensions
+     * below it. */
+    static const int64_t ime_gated[][3]
+            = {{64, 64, 2}, {64, 64, 1}, {7, 7, 7}, {1, 1, 4096}};
+    for (size_t i = 0; i < sizeof(ime_gated) / sizeof(ime_gated[0]); i++) {
+        rvcl_op_desc_t gated;
+        memset(&gated, 0, sizeof(gated));
+        gated.matmul = make_request(ime_gated[i][0], ime_gated[i][1],
+                ime_gated[i][2], RVCL_DTYPE_FP16, RVCL_DTYPE_FP16,
+                RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                "padding-dominant shape %lldx%lldx%lld sorts matrix behind "
+                "rvv",
+                (long long)ime_gated[i][0], (long long)ime_gated[i][1],
+                (long long)ime_gated[i][2]);
+        CHECK(rvcl_cost_matmul_ime(&gated, &cap_ime)
+                        > rvcl_cost_matmul_rvv(&gated, &cap_ime),
+                msg);
+    }
+
+    /* An empty output dimension has no tile to fill: it must take the
+     * gated branch instead of dividing by the zero tile count. Dispatch
+     * rejects such a request, but the score is exported and must stay
+     * defined for a direct caller. */
+    rvcl_op_desc_t empty_n;
+    memset(&empty_n, 0, sizeof(empty_n));
+    empty_n.matmul = make_request(64, 0, 2, RVCL_DTYPE_FP16, RVCL_DTYPE_FP16,
+            RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+    CHECK(rvcl_cost_matmul_ime(&empty_n, &cap_ime)
+                    > rvcl_cost_matmul_rvv(&empty_n, &cap_ime),
+            "empty n takes the gated branch without a zero-tile division");
 }
 
 /* TC-AC3-14: real-scoring contention over the built-in matmul
@@ -1909,6 +1974,58 @@ static void case_inject_cost_contention(void) {
     rvcl_dispatch_cache_clear();
 }
 
+/* TC-AC4-01: the hardware matrix entry and the f16 tuple selection. On a
+ * host that reports the extension the f16 request must select a matrix
+ * entry (equal cost is resolved by registration order); on any other host
+ * it must never select one. An f32 request must never select one either.
+ * The check runs against whatever snapshot is active, so the same case
+ * serves the real host here and the non-matrix hosts in CI. */
+static void case_ime_selection(void) {
+    printf("TC-AC4-01 matrix-extension selection\n");
+    const int have_entry
+            = rvcl_registry_find_factory("rvcl_matmul_f16_ime_1024") != NULL
+            || rvcl_registry_find_factory("rvcl_matmul_f16_ime_c") != NULL;
+    if (!have_entry) {
+        printf("  skip: IME backend not built\n");
+        return;
+    }
+    rvcl_dispatch_cache_clear();
+    const int ime_host
+            = rvcl_capability_has(rvcl_get_capability(), RVCL_FEATURE_IME);
+
+    const rvcl_matmul_desc_t f16 = make_request(64, 64, 64, RVCL_DTYPE_FP16,
+            RVCL_DTYPE_FP16, RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+    rvcl_dispatch_result_t *r = NULL;
+    CHECK(rvcl_dispatch_matmul(&f16, &r) == RVCL_SUCCESS,
+            "f16 dispatch succeeds");
+    const char *name = r ? rvcl_dispatch_kernel_name(r) : NULL;
+    const int is_ime = name && strstr(name, "_ime_") != NULL;
+    char msg[160];
+    if (ime_host) {
+        snprintf(msg, sizeof(msg),
+                "matrix host selects the matrix entry (got %s)",
+                name ? name : "-");
+        CHECK(is_ime, msg);
+    } else {
+        snprintf(msg, sizeof(msg),
+                "non-matrix host avoids the matrix entry (got %s)",
+                name ? name : "-");
+        CHECK(name && !is_ime, msg);
+    }
+    rvcl_dispatch_release(r);
+    r = NULL;
+
+    const rvcl_matmul_desc_t f32 = make_request(64, 64, 64, RVCL_DTYPE_FP32,
+            RVCL_DTYPE_FP32, RVCL_DTYPE_AUTO, RVCL_DTYPE_FP32);
+    CHECK(rvcl_dispatch_matmul(&f32, &r) == RVCL_SUCCESS,
+            "f32 dispatch succeeds");
+    name = r ? rvcl_dispatch_kernel_name(r) : NULL;
+    CHECK(name && strstr(name, "_ime_") == NULL,
+            "f32 never selects a matrix entry");
+    rvcl_dispatch_release(r);
+    rvcl_dispatch_cache_clear();
+}
+
 static int run_inject_mode(void) {
     printf("== dispatch unit tests: injection subset ==\n");
     CHECK(rvcl_init() == RVCL_SUCCESS, "library init succeeds");
@@ -1919,6 +2036,7 @@ static int run_inject_mode(void) {
     case_inject_tier_preference();
     case_inject_tier_exclusion();
     case_inject_cost_contention();
+    case_ime_selection();
 
     if (g_failures) printf("FAILURES: %d\n", g_failures);
     return g_failures ? 1 : 0;
@@ -1951,6 +2069,7 @@ int main(int argc, char **argv) {
     tc20_cost_scoring();
     tc21_block_scale();
     tc22_stat_slots();
+    case_ime_selection();
 
     if (g_failures) printf("FAILURES: %d\n", g_failures);
     return g_failures ? 1 : 0;

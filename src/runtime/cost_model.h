@@ -49,6 +49,27 @@ RVCL_API uint64_t rvcl_cost_matmul_rvv(
         const rvcl_op_desc_t *desc, const rvcl_capability_t *cap);
 
 /*
+ * MatMul, IME backend category: the hardware matrix path scores at or
+ * below the RVV category on a host that reports the extension, so the
+ * more specialized kernel wins outright or ties and is resolved by
+ * registration order (IME registers first). Off such a host it scores
+ * one step above the RVV category, which keeps the portable IME entry
+ * behind the RVV entry so the existing selection is unchanged. A reduction
+ * that pads the K work at least 4x (k <= 2 of a tile) over a small output
+ * (at most 64 tiles), or an output that fills no tile at all (both m and n
+ * below the tile), also scores one step above RVV: there the matrix kernel
+ * pads the reduction or spends a whole tile on a sliver, work the vector
+ * kernel does not pay and a small output cannot amortize. An empty output
+ * dimension (n = 0) takes the same gated branch, so the exported score
+ * stays defined for a caller that bypasses the dispatcher's
+ * positive-dimension check. Larger and merely ragged requests keep the
+ * matrix entry. Above the gate the shape heuristic uses the kernel's
+ * preferred tile.
+ */
+RVCL_API uint64_t rvcl_cost_matmul_ime(
+        const rvcl_op_desc_t *desc, const rvcl_capability_t *cap);
+
+/*
  * MatMul, reference backend category: heuristic cost = per-element
  * coefficient (expensive, the correctness-first triple loop) x shape
  * heuristic, no tier gain. Registered last as the unbounded fallback, so

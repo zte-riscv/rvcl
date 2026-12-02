@@ -132,7 +132,8 @@ Runnable examples (each registered as a ctest target):
 | Option               | Default            | Meaning                                                                                                 |
 | -------------------- | ------------------ | ------------------------------------------------------------------------------------------------------- |
 | `RVCL_ENABLE_RVV`    | `ON`               | RVV backend; the intrinsics and JIT paths compile on RISC-V hosts, other hosts keep the portable C path |
-| `RVCL_ENABLE_IME`    | `OFF`              | IME backend                                                                                             |
+| `RVCL_ENABLE_IME`    | `OFF`              | IME backend; the C path builds anywhere, the instruction path needs `RVCL_IME_MARCH`                  |
+| `RVCL_IME_MARCH`     | empty              | `-march` for the IME instruction path (e.g. `rv64gcv_zvfh`); requires binutils >= 2.47 or a vendor-patched assembler |
 | `RVCL_ENABLE_VME`    | `OFF`              | VME backend                                                                                             |
 | `RVCL_ENABLE_AME`    | `OFF`              | AME backend                                                                                             |
 | `RVCL_ENABLE_OMP`    | `OFF`              | Built-in OpenMP scheduler (standalone product shape)                                                    |
@@ -285,6 +286,29 @@ dilation field. Its dtypes are f32, f16 and bf16, always accumulating into and
 writing out f32; its corpus cases carry the algorithm and the window geometry in
 a params column.
 
+**IME** (opt-in, `RVCL_ENABLE_IME=ON`) is the f16 matrix-multiply backend for
+RISC-V integrated-matrix-extension cores: `src/backends/ime/` holds the 8x8x8
+tile packing, the C and instruction micro-kernels and the adapter.
+`rvcl_matmul_f16_ime_1024` is registered with `{IME, FP16}` and a 1024-bit tier,
+so dispatch routes f16 to it only when every CPU in the process affinity mask
+executes the extension — pin the process (for example with `taskset`) before
+the first capability query; a mixed mask reports the feature absent and f16
+stays on RVV. The probe trials the matrix instruction on each CPU under SIGILL
+protection and requires the exact 1024-bit width, so no CPU-profile list needs
+to be maintained. `RVCL_IME_KERNEL=auto|c|ime` forces a micro-kernel path, and
+`--path=c|ime` does the same for the benchmark's kernel-only metric — but only
+for a case dispatch already routed to the IME backend, so `--path=ime` on an
+f16 case resolves only on an IME host (elsewhere it exits "unavailable" even
+though the portable `c` path exists). The C path runs on any host; the
+instruction path compiles only where `__riscv_vector` is visible, so on a
+default (non-vector) `-march` it needs `RVCL_IME_MARCH` set to a vector march
+such as `rv64gcv_zvfh`. The instruction path is inline assembly, so the
+assembler must accept `xsmtvdotii` (GNU binutils >= 2.47 or a vendor-patched
+toolchain); configure fails with that requirement when the selected march
+cannot assemble it. Builds without the instruction path (non-RISC-V and
+non-vector RISC-V) register the featureless `rvcl_matmul_f16_ime_c` entry, so
+the backend's f16 path exists wherever the backend is compiled.
+
 ### Add a backend
 
 A new backend takes four fixed steps, and no framework code changes:
@@ -372,6 +396,7 @@ rvcl/
 │   ├── operators/       # semantic-layer operators (matmul, conv2d, inner_product, pooling)
 │   └── backends/
 │       ├── reference/   # golden implementations (matmul, gemv)
+│       ├── ime/         # f16 matrix-extension GEMM, tile packing, path table
 │       └── rvv/         # C / intrinsics kernels, panel packing, path table
 │           └── jit/     # xbyak_riscv JIT kernels (f32/f16/fp8/mxfp8/s8u8)
 ├── examples/            # matmul, dispatch, scheduler, matmul_multicore, vendor_kernel
@@ -388,15 +413,19 @@ Three workflows gate the repository:
 - **`ci-lint`** — clang-format-18, the Apache-2.0 license header check,
   Conventional Commits (including the PR title, since `main` squash-merges it),
   and clang-tidy-18 with zero-warning tolerance.
-- **`ci-x86`** — the default tier, plus an OpenMP tier and two sanitizer tiers
+- **`ci-x86`** — the default tier, plus an OpenMP tier, an IME portable tier
+  (`RVCL_ENABLE_IME=ON`: the matrix backend's packing, selection and C kernel
+  compile and run on a host without the extension) and two sanitizer tiers
   (ASan+UBSan, and TSan). TSan drives `tests/concurrent_test.cpp` through
   concurrent `kernel_run` (exclusive slices with pre-packing), concurrent
   first-call dispatch, concurrent semantic calls and concurrent first-call
   capability — the evidence chain behind the concurrency claims.
 - **`ci-riscv`** — cross-compile plus QEMU execution across three
   configurations: baseline `rv64gc` at vlen=128, vector `rv64gcv_zvfh` at
-  vlen=128 and vlen=256. The capability assertion target runs first in every
-  tier.
+  vlen=128 and vlen=256, plus a compile-only IME tier that builds the
+  instruction path (`RVCL_ENABLE_IME=ON` with a vector `RVCL_IME_MARCH` and an
+  IME-capable assembler). The capability assertion target runs first in every
+  executable tier.
 
 Test tiers are chosen at configure time by `RVCL_TEST_SET` (`smoke` < `ci` <
 `all`, default `smoke`) and selected at run time by label
