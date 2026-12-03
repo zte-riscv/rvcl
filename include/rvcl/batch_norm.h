@@ -37,7 +37,9 @@ extern "C" {
  * accumulation is fp32, so the up-conversion of a narrow input is exact.
  * mean and variance are required length-c fp32 vectors; scale and shift are
  * optional length-c fp32 vectors: pass NULL for one that desc->use_scale /
- * desc->use_shift leaves off, which is the constant 1 or 0.
+ * desc->use_shift leaves off, which is the constant 1 or 0. The caller must
+ * supply variance >= 0 and variance + eps > 0; a negative variance or a
+ * non-positive denominator produces NaN and is a caller error.
  *
  * Returns RVCL_UNSUPPORTED when no kernel serves the requested tuple on
  * this host.

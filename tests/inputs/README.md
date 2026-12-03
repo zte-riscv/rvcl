@@ -30,7 +30,7 @@ tests/inputs/
 │   └── test_layer_norm_ci    # CI set (29 cases)
 ├── batch_norm/              # params column carries mb/c/spatial/eps/scale/shift flags
 │   ├── test_batch_norm_smoke # PR gate set (8 cases: shape x optional params)
-│   └── test_batch_norm_ci    # CI set (33 cases)
+│   └── test_batch_norm_ci    # CI set (36 cases)
 └── <op>/ …                  # new operator = new directory (v0.5+, follows the library)
 ```
 
@@ -222,7 +222,7 @@ registered and per-kernel coverage comes from `run_named` inside the
 differential. The kernel packs nothing, so the tail family is about the
 vector length alone: the corpus covers spatial tail widths (1, 3, 5, 7, 9,
 13, 17, 33, 65, 129, 257 and 1023, next to the exact multiples 8, 16, 32,
-128 and 512), the channel scan, the batch scan, both eps values the corpus
+64, 128 and 512), the channel scan, the batch scan, both eps values the corpus
 uses (0 and 1e-5) and all four `use_scale` x `use_shift` combinations. The
 `spatial = 1` degenerate case is covered.
 

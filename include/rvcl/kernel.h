@@ -331,7 +331,10 @@ typedef struct {
  * The statistics are inputs, not produced: mean and variance are length-c
  * vectors carried on the STAT_MEAN / STAT_VARIANCE slots, and scale and
  * shift are optional length-c vectors on STAT_SCALE / STAT_SHIFT selected by
- * use_scale / use_shift (a missing one is the constant 1 or 0). src uses
+ * use_scale / use_shift (a missing one is the constant 1 or 0). The caller
+ * must supply variance >= 0 and variance + eps > 0; a negative variance or a
+ * non-positive denominator produces NaN and is a caller error (validate()
+ * rejects a negative eps but does not inspect the variance values). src uses
  * dtype_a, dst is fp32 and the accumulation is fp32, so the up-conversion of
  * a narrow input is exact. Training mode, running-stat updates and fused
  * activations are out of scope. Quantization is not part of the v0.x
