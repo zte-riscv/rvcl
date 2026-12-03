@@ -560,6 +560,10 @@ static void fill_case(case_t *cs, const dtype_ops_t *op, bench_mode_t mode) {
                 (int32_t *)cs->bias, (size_t)bias_elems, seed ^ 0x85ebca6bu);
     else
         lcg_fill_f32(cs->bias, (size_t)bias_elems, seed ^ 0x85ebca6bu);
+    /* A row that constrains its parameter domain (batch norm's non-negative
+     * variance) remaps its own slice here, before the golden and the pack
+     * read the same buffer. */
+    if (cs->slot->params_init) cs->slot->params_init(&cs->od, cs->bias);
     if (!narrow) return;
 
     if (mode == MODE_P && op->f32_to_storage) {

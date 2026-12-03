@@ -473,6 +473,10 @@ static int run_case(const op_slot_t *slot, const corpus_case_t *cc,
         lcg_fill_i32((int32_t *)bias, (size_t)bias_elems, seed ^ 0x85ebca6bu);
     else
         lcg_fill_f32(bias, (size_t)bias_elems, seed ^ 0x85ebca6bu);
+    /* A row that constrains its parameter domain (batch norm's non-negative
+     * variance) remaps its own slice here, before the golden and the pack
+     * read the same buffer. */
+    if (slot->params_init) slot->params_init(&od, bias);
 
     /* dtype-storage A/B buffers, sized and filled through the test table */
     void *a = malloc((size_t)a_elems * op->elt);
@@ -591,7 +595,7 @@ int main(int argc, char **argv) {
                     "[--dt=f32|f16|bf16|f8_e4m3|f8_e5m2|mxfp8e4m3|mxfp8e5m2|"
                     "nvfp4|mxfp4|s8|u8] "
                     "[--op=matmul|gemv|conv2d|inner_product|pooling|"
-                    "layer_norm]\n",
+                    "layer_norm|batch_norm]\n",
                     argv[0]);
             return 2;
         }
@@ -606,8 +610,8 @@ int main(int argc, char **argv) {
         if (!slot) {
             fprintf(stderr,
                     "error: bad value for --op: '%s' "
-                    "(want matmul, gemv, conv2d, inner_product, pooling or "
-                    "layer_norm)\n",
+                    "(want matmul, gemv, conv2d, inner_product, pooling, "
+                    "layer_norm or batch_norm)\n",
                     op_arg);
             return 2;
         }

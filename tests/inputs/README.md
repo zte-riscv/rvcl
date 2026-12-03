@@ -28,6 +28,9 @@ tests/inputs/
 ├── layer_norm/              # params column carries rows/norm_size/eps/scale/shift flags
 │   ├── test_layer_norm_smoke # PR gate set (8 cases: row shape x optional params)
 │   └── test_layer_norm_ci    # CI set (29 cases)
+├── batch_norm/              # params column carries mb/c/spatial/eps/scale/shift flags
+│   ├── test_batch_norm_smoke # PR gate set (8 cases: shape x optional params)
+│   └── test_batch_norm_ci    # CI set (33 cases)
 └── <op>/ …                  # new operator = new directory (v0.5+, follows the library)
 ```
 
@@ -189,6 +192,39 @@ the corpus covers norm_size tail widths (1, 3, 5, 7, 9, 13, 17, 31, 33, 65,
 129, 257 and 1023, next to the exact multiples 8, 16, 32, 64, 128 and 512),
 the rows scan, both eps values the corpus uses (0 and 1e-5) and all four
 `use_scale` x `use_shift` combinations.
+
+**batch_norm** — the required shape, then the optional keys, each
+`<key><decimal>`:
+
+```ebnf
+batch_norm_params := 'mb' dec 'c' dec 'sp' dec [ 'e' dec ] [ 'sc' dec ] [ 'sh' dec ] ;
+```
+
+`mb` is the batch size, `c` the channel count and `sp` the elements per
+channel per batch item; all three are required. The statistics are inputs,
+not produced: mean and variance are always length-`c` vectors, so no params
+key selects them. `e` is eps scaled by 1e9, an integer so the value stays
+inside the params alphabet (`e0` = 0, `e10000` = 1e-5); it defaults to 0.
+`sc` and `sh` are the `use_scale` / `use_shift` flags (1 = read the length
+`c` vector, 0 = the constant 1 / 0) and default to 0. Keys must appear in
+this order, at most once each; an unknown, out-of-order, repeated or missing
+required key is an error, as is a flag outside 0..1. The shape and params
+columns must agree on the row view (one work row per channel):
+
+```text
+M = c      N = mb*spatial      K = 1
+```
+
+`--dt` for batch_norm: `f32`, `f16` and `bf16`, inputs in the case dtype and
+accumulation and output always fp32 (exact up-conversion). Like pooling and
+layer_norm there is no JIT micro-kernel, so no forced-path targets are
+registered and per-kernel coverage comes from `run_named` inside the
+differential. The kernel packs nothing, so the tail family is about the
+vector length alone: the corpus covers spatial tail widths (1, 3, 5, 7, 9,
+13, 17, 33, 65, 129, 257 and 1023, next to the exact multiples 8, 16, 32,
+128 and 512), the channel scan, the batch scan, both eps values the corpus
+uses (0 and 1e-5) and all four `use_scale` x `use_shift` combinations. The
+`spatial = 1` degenerate case is covered.
 
 ## Semantics
 

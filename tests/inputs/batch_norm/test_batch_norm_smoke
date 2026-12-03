@@ -1,0 +1,22 @@
+# batch_norm smoke — PR gate: the channel/batch/spatial shape and the
+# optional-parameter families
+#
+# Shape column = the case's row view: MxNxK with
+#   M = c, N = mb*spatial, K = 1
+# and the params column carries the normalization in the fixed key order
+#   mb,c,sp[,e][,sc][,sh]
+# (see tests/inputs/README.md). The two columns must agree; a mismatch is a
+# parse error. e is eps scaled by 1e9 (e0 = 0, e10000 = 1e-5), sc selects
+# use_scale and sh selects use_shift (1 = read the STAT_SCALE / STAT_SHIFT
+# vector, 0 = the constant 1 / 0). mean and variance are always inputs.
+#
+# f32 is bit-exact against the scalar golden; f16/bf16 compare at the dtype
+# trait tolerance (exact up-conversion, fp32 accumulation).
+3x16x1 mb2c3sp8e0sc1sh1 n"plain_3ch"
+1x7x1 mb1c1sp7e0sc1sh1 n"single_channel"
+1x52x1 mb4c1sp13e10000sc1sh1 n"spatial13_tail_eps"
+2x99x1 mb3c2sp33e10000sc0sh0 n"spatial33_no_scale_shift"
+1x5x1 mb5c1sp1e10000sc1sh1 n"spatial1_single"
+1x18x1 mb2c1sp9e0sc1sh0 n"scale_only"
+1x18x1 mb2c1sp9e0sc0sh1 n"shift_only"
+4x65x1 mb1c4sp65e10000sc1sh1 n"spatial65_tail_4ch"
