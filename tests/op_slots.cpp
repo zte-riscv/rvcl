@@ -1741,6 +1741,7 @@ static const op_slot_t k_op_slots[] = {
                 /* transposing pack + GEMM has no micro-kernel-only timing
                  * path (the pack is part of every run). */
                 .can_timing = 0,
+                .params_init = NULL,
         },
         {
                 .name = "pooling",
