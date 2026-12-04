@@ -113,6 +113,7 @@ set(RVCL_RUNTIME_SOURCES
     src/operators/pooling.cpp
     src/operators/layer_norm.cpp
     src/operators/batch_norm.cpp
+    src/operators/softmax.cpp
     src/backends/reference/reference_matmul.cpp
     src/backends/reference/reference_gemv.cpp
 )
@@ -139,6 +140,7 @@ if(RVCL_ENABLE_RVV)
         src/backends/rvv/rvv_pooling.cpp
         src/backends/rvv/rvv_layer_norm.cpp
         src/backends/rvv/rvv_batch_norm.cpp
+        src/backends/rvv/rvv_softmax.cpp
     )
     # The JIT micro-kernels compile on RISC-V hosts only, always at the
     # baseline -march and never under the RVCL_RVV_MARCH override below:
@@ -193,7 +195,8 @@ set_target_properties(rvcl PROPERTIES
 include/rvcl/capability.h;include/rvcl/memory.h;include/rvcl/scheduler.h;\
 include/rvcl/kernel.h;include/rvcl/registry.h;include/rvcl/dispatch.h;\
 include/rvcl/matmul.h;include/rvcl/conv2d.h;include/rvcl/inner_product.h;\
-include/rvcl/pooling.h;include/rvcl/layer_norm.h;include/rvcl/batch_norm.h"
+include/rvcl/pooling.h;include/rvcl/layer_norm.h;include/rvcl/batch_norm.h;\
+include/rvcl/softmax.h"
 )
 
 target_include_directories(rvcl
@@ -296,6 +299,7 @@ if(RVCL_ENABLE_RVV AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
             src/backends/rvv/rvv_pooling.cpp
             src/backends/rvv/rvv_layer_norm.cpp
             src/backends/rvv/rvv_batch_norm.cpp
+            src/backends/rvv/rvv_softmax.cpp
             PROPERTIES COMPILE_OPTIONS "-march=${RVCL_RVV_MARCH}")
         # rvv_gemm_bf16.cpp is deliberately NOT in the march list: it has no
         # __riscv_vector intrinsics (the C path uses soft conversions, the
@@ -697,6 +701,8 @@ if(RVCL_BUILD_TESTS)
     rvcl_add_corpus(layer_norm ci    test_layer_norm_ci    "f32;f16;bf16" FALSE)
     rvcl_add_corpus(batch_norm smoke test_batch_norm_smoke "f32;f16;bf16" FALSE)
     rvcl_add_corpus(batch_norm ci    test_batch_norm_ci    "f32;f16;bf16" FALSE)
+    rvcl_add_corpus(softmax smoke test_softmax_smoke "f32;f16;bf16" FALSE)
+    rvcl_add_corpus(softmax ci    test_softmax_ci    "f32;f16;bf16" FALSE)
 
     # Layer norm vector path: like pooling, the row-wise kernel is
     # intrinsics-only (there is no separate micro-kernel to pin), so its own
@@ -745,6 +751,32 @@ if(RVCL_BUILD_TESTS)
                                 --batch=${CMAKE_CURRENT_SOURCE_DIR}/tests/inputs/batch_norm/${file}
                                 --dt=${dt})
                     set_tests_properties(test_batch_norm_modeC_${set}_${dt}_vec
+                        PROPERTIES LABELS "corpus;${set}"
+                        ENVIRONMENT "RVCL_RVV_KERNEL=auto")
+                endforeach()
+            endif()
+        endforeach()
+    endif()
+
+    # Softmax vector path: same shape as the layer norm target — the row-wise
+    # kernel is intrinsics-only, so its own ctest target is the same corpus
+    # compiled with the vector -march, pinned to the auto selection, and
+    # registered only when the override is set.
+    if(RVCL_ENABLE_RVV AND RVCL_RVV_MARCH
+            AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
+        foreach(set smoke ci)
+            if(RVCL_TEST_SET STREQUAL "all"
+                    OR (RVCL_TEST_SET STREQUAL "ci"
+                        AND NOT "${set}" STREQUAL "weekly")
+                    OR (RVCL_TEST_SET STREQUAL "smoke"
+                        AND "${set}" STREQUAL "smoke"))
+                set(file test_softmax_${set})
+                foreach(dt f32 f16 bf16)
+                    add_test(NAME test_softmax_modeC_${set}_${dt}_vec
+                        COMMAND rvcl_differential
+                                --batch=${CMAKE_CURRENT_SOURCE_DIR}/tests/inputs/softmax/${file}
+                                --dt=${dt})
+                    set_tests_properties(test_softmax_modeC_${set}_${dt}_vec
                         PROPERTIES LABELS "corpus;${set}"
                         ENVIRONMENT "RVCL_RVV_KERNEL=auto")
                 endforeach()

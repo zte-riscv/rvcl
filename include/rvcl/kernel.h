@@ -355,6 +355,35 @@ typedef struct {
     rvcl_quant_ctx_t quant; /* zero-init for non-quantized */
 } rvcl_batch_norm_desc_t;
 
+/*
+ * Dense softmax over the innermost axis of a plain [rows][axis_size]
+ * row-major tensor:
+ *   m = max_c x[c]
+ *   d[c] = x[c] - m
+ *   denom = sum_c exp(d[c])
+ *   y[c] = exp(d[c]) * (denom ? 1 / denom : 1)
+ * computed in three passes over the row (max, denominator, write-back) in
+ * ascending c order; the write-back recomputes exp(x - m) instead of
+ * staging it, which is bit-identical because exp is deterministic and
+ * keeps the kernel workspace-free. Subtracting the row maximum keeps
+ * exp(d) in (0, 1] even for inputs near the fp32 exp overflow threshold.
+ * src uses dtype_a, dst is fp32 and the accumulation is fp32, so the
+ * up-conversion of a narrow input is exact. This is the dense single-axis
+ * form only: logsoftmax is not served and a softmax over another axis is
+ * expressed by the caller's tensor layout.
+ * Quantization is not part of the v0.x SOFTMAX path: validate() rejects a
+ * quantized request.
+ */
+typedef struct {
+    int64_t rows; /* number of normalized rows */
+    int64_t axis_size; /* elements per row (the softmax axis) */
+    rvcl_dtype_t dtype_a, dtype_b, dtype_acc, dtype_c;
+    /* Softmax has no bias term: this stays RVCL_DTYPE_AUTO and validate()
+     * rejects a request that names one. */
+    rvcl_dtype_t dtype_bias;
+    rvcl_quant_ctx_t quant; /* zero-init for non-quantized */
+} rvcl_softmax_desc_t;
+
 typedef union rvcl_op_desc {
     rvcl_matmul_desc_t matmul;
     rvcl_gemv_desc_t gemv;
@@ -363,6 +392,7 @@ typedef union rvcl_op_desc {
     rvcl_pooling_desc_t pooling;
     rvcl_layer_norm_desc_t layer_norm;
     rvcl_batch_norm_desc_t batch_norm;
+    rvcl_softmax_desc_t softmax;
 } rvcl_op_desc_t;
 
 /* ------------------------------------------------------------ kernel vtable */

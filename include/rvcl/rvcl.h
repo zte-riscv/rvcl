@@ -32,6 +32,7 @@
 #include "rvcl/pooling.h"
 #include "rvcl/registry.h"
 #include "rvcl/scheduler.h"
+#include "rvcl/softmax.h"
 #include "rvcl/types.h"
 
 #endif /* RVCL_H */

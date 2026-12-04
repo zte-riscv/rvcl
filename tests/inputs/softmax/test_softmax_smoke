@@ -1,0 +1,21 @@
+# softmax smoke — PR gate: the row shape and the axis tail
+#
+# Shape column = the case's view: MxNxK with
+#   M = rows, N = axis_size, K = 1
+# and the params column carries the two required keys in fixed order
+#   rows,ax
+# (see tests/inputs/README.md). The two columns must agree on both numbers; a
+# mismatch is a parse error. Softmax has one operand: the source is the
+# [rows][axis_size] matrix and the destination is the same shape in fp32.
+#
+# f32 is bit-exact against the scalar golden (ordered max, ordered
+# denominator, one multiply by the reciprocal); f16/bf16 compare at the dtype
+# trait tolerance (exact up-conversion, fp32 accumulation and output).
+2x8x1 rows2ax8 n"plain_8"
+1x7x1 rows1ax7 n"ax7_tail"
+4x13x1 rows4ax13 n"ax13_tail"
+3x33x1 rows3ax33 n"ax33_tail"
+5x1x1 rows5ax1 n"ax1_single"
+2x9x1 rows2ax9 n"ax9_tail"
+1x65x1 rows1ax65 n"ax65_tail"
+6x17x1 rows6ax17 n"rows6_ax17_tail"

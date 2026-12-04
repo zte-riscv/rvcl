@@ -1,0 +1,48 @@
+# softmax ci — three dtypes x the row shape, the axis tail and the wide axis
+#
+# Shape column = the case's view: MxNxK with M = rows, N = axis_size, K = 1;
+# the params column carries the two required keys in fixed order rows,ax (see
+# tests/inputs/README.md). Softmax has one operand: the source is the
+# [rows][axis_size] matrix and the destination is the same shape in fp32.
+#
+# Families covered: the axis tail (sizes that are not a multiple of the vector
+# length: 1, 3, 5, 7, 9, 13, 17, 31, 33, 65, 127, 129), the rows scan (1, 2,
+# 3, 5, 8, 17, 32), the axis sizes that cross one and several VLMAX strips
+# (128, 255, 512, 1023), and single-element rows where the output is
+# identically one.
+#
+# f32 is bit-exact against the scalar golden; f16/bf16 compare at the dtype
+# trait tolerance.
+1x1x1 rows1ax1 n"ax1"
+2x3x1 rows2ax3 n"ax3_tail"
+3x5x1 rows3ax5 n"ax5_tail"
+5x7x1 rows5ax7 n"ax7_tail"
+2x9x1 rows2ax9 n"ax9_tail"
+4x13x1 rows4ax13 n"ax13_tail"
+8x17x1 rows8ax17 n"ax17_tail"
+3x31x1 rows3ax31 n"ax31_tail"
+2x33x1 rows2ax33 n"ax33_tail"
+1x65x1 rows1ax65 n"ax65_tail"
+2x127x1 rows2ax127 n"ax127_tail"
+1x129x1 rows1ax129 n"ax129_tail"
+
+17x8x1 rows17ax8 n"rows17_plain"
+1x16x1 rows1ax16 n"rows1_plain"
+2x64x1 rows2ax64 n"rows2_plain"
+5x32x1 rows5ax32 n"rows5_plain"
+8x8x1 rows8ax8 n"rows8_plain"
+3x96x1 rows3ax96 n"rows3_plain"
+32x5x1 rows32ax5 n"rows32_ax5_tail"
+
+2x128x1 rows2ax128 n"ax128_one_strip"
+3x255x1 rows3ax255 n"ax255_strip_tail"
+2x512x1 rows2ax512 n"ax512_wide"
+6x1023x1 rows6ax1023 n"ax1023_wide_tail"
+
+16x17x1 rows16ax17 n"rows16_ax17_tail"
+32x31x1 rows32ax31 n"rows32_ax31_tail"
+4x257x1 rows4ax257 n"rows4_ax257"
+2x1000x1 rows2ax1000 n"ax1000_wide"
+1x2047x1 rows1ax2047 n"ax2047_wide_tail"
+5x1x1 rows5ax1 n"ax1_single"
+7x2x1 rows7ax2 n"ax2_pair"

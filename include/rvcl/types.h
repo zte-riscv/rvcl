@@ -112,6 +112,7 @@ typedef enum {
     RVCL_OP_POOLING,
     RVCL_OP_LAYER_NORM,
     RVCL_OP_BATCH_NORM,
+    RVCL_OP_SOFTMAX,
     RVCL_OP_COUNT,
 } rvcl_operation_t;
 
