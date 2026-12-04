@@ -87,6 +87,12 @@ RVCL_API rvcl_status_t rvcl_dispatch_layer_norm(
 RVCL_API rvcl_status_t rvcl_dispatch_batch_norm(
         const rvcl_batch_norm_desc_t *desc, rvcl_dispatch_result_t **result);
 
+/* Same pipeline keyed on the SOFTMAX op-table row. The shape stage sees the
+ * row view of the dense softmax: m = rows, n = axis_size, k = 1 (one
+ * reduction per work row, no splittable reduction axis). */
+RVCL_API rvcl_status_t rvcl_dispatch_softmax(
+        const rvcl_softmax_desc_t *desc, rvcl_dispatch_result_t **result);
+
 /* Kernel name of the selection (for verbose / tests). */
 RVCL_API const char *rvcl_dispatch_kernel_name(const rvcl_dispatch_result_t *r);
 

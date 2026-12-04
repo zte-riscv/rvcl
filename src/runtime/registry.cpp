@@ -316,6 +316,11 @@ public:
     batch_norm_registry_t() : kernel_registry_base_t(RVCL_OP_BATCH_NORM) {}
 };
 
+class softmax_registry_t final : public kernel_registry_base_t {
+public:
+    softmax_registry_t() : kernel_registry_base_t(RVCL_OP_SOFTMAX) {}
+};
+
 class reserved_registry_t final : public kernel_registry_base_t {
 public:
     reserved_registry_t() : kernel_registry_base_t(RVCL_OP_RESERVED) {}
@@ -361,6 +366,7 @@ private:
         by_op_[RVCL_OP_POOLING] = &pooling_;
         by_op_[RVCL_OP_LAYER_NORM] = &layer_norm_;
         by_op_[RVCL_OP_BATCH_NORM] = &batch_norm_;
+        by_op_[RVCL_OP_SOFTMAX] = &softmax_;
     }
     registry_set_t(const registry_set_t &) = delete;
     registry_set_t &operator=(const registry_set_t &) = delete;
@@ -397,6 +403,7 @@ private:
     pooling_registry_t pooling_;
     layer_norm_registry_t layer_norm_;
     batch_norm_registry_t batch_norm_;
+    softmax_registry_t softmax_;
     kernel_registry_base_t *by_op_[RVCL_OP_COUNT];
     registry_slot_t pool_[RVCL_REGISTRY_MAX_KERNELS];
     registry_handle_t global_order_[RVCL_REGISTRY_MAX_KERNELS];

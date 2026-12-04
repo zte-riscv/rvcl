@@ -40,6 +40,8 @@
  * ctest runs the same corpus through both — cross-validation is the
  * feature. */
 
+#include <float.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -566,6 +568,97 @@ static void recording_parallel_for(rvcl_ischeduler_t *s,
     }
 }
 
+/* Softmax fixed semantics section: the corpus fill is a uniform LCG in
+ * [-0.5, 0.5), so it can never reach the rows whose behavior the operator's
+ * contract pins down (a constant row, the +-88 extremes that separate
+ * "subtract the max" from a plain exp overflow, and a NaN sample). Those are
+ * checked here against a scalar golden that follows the same three-pass
+ * formula as the kernel: max seeded from -FLT_MAX and folded left to right,
+ * denom += expf(x - max), inv = denom ? 1 / denom : 1, y = expf(x - max) *
+ * inv. fp32 must match bit for bit; the NaN row must agree on NaN-ness
+ * position by position (the fp32 comparator elsewhere uses !=, which a
+ * NaN-vs-NaN pair would fail, so this section compares with an explicit
+ * isnan escape). */
+static void softmax_fixed_section(void) {
+    enum { SM_ROWS = 5, SM_N = 7 };
+    static const float k_sm_src[SM_ROWS][SM_N] = {
+            {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f}, /* constant */
+            {-88.0f, -88.0f, -88.0f, -88.0f, -88.0f, -88.0f,
+                    -88.0f}, /* constant, expf underflow side */
+            {-88.0f, -58.666f, -29.333f, 0.0f, 29.333f, 58.666f,
+                    88.0f}, /* full +-88 span: no overflow after the max */
+            {1.0f, -2.0f, NAN, 4.0f, -8.0f, 16.0f,
+                    -32.0f}, /* NaN sample poisons the whole row */
+            {1e-8f, -1e-8f, 0.0f, 100.0f, -100.0f, 50.0f, -50.0f},
+    };
+    float sm_src[SM_ROWS * SM_N], sm_dst[SM_ROWS * SM_N];
+    float sm_want[SM_ROWS * SM_N];
+    for (int i = 0; i < SM_ROWS * SM_N; i++)
+        sm_src[i] = k_sm_src[i / SM_N][i % SM_N];
+    memset(sm_dst, 0, sizeof(sm_dst));
+    for (int r = 0; r < SM_ROWS; r++) {
+        const float *x = sm_src + (size_t)r * SM_N;
+        float *y = sm_want + (size_t)r * SM_N;
+        float max = -FLT_MAX;
+        for (int j = 0; j < SM_N; j++)
+            if (x[j] > max) max = x[j];
+        float denom = 0.0f;
+        for (int j = 0; j < SM_N; j++)
+            denom += expf(x[j] - max);
+        const float inv = denom != 0.0f ? 1.0f / denom : 1.0f;
+        for (int j = 0; j < SM_N; j++)
+            y[j] = expf(x[j] - max) * inv;
+    }
+
+    rvcl_softmax_desc_t sd = {
+            .rows = SM_ROWS,
+            .axis_size = SM_N,
+            .dtype_a = RVCL_DTYPE_FP32,
+            .dtype_b = RVCL_DTYPE_AUTO,
+            .dtype_acc = RVCL_DTYPE_AUTO,
+            .dtype_c = RVCL_DTYPE_FP32,
+            .dtype_bias = RVCL_DTYPE_AUTO,
+            .quant = {},
+    };
+    CHECK(rvcl_softmax(&sd, sm_src, sm_dst) == RVCL_SUCCESS,
+            "softmax f32 fixed rows run");
+    int sm_bad = 0, sm_nan_ok = 1;
+    for (int r = 0; r < SM_ROWS; r++)
+        for (int j = 0; j < SM_N; j++) {
+            const float g = sm_dst[r * SM_N + j];
+            const float w = sm_want[r * SM_N + j];
+            if (isnan(w)) {
+                if (!isnan(g)) sm_nan_ok = 0;
+            } else if (g != w) {
+                sm_bad++;
+            }
+        }
+    CHECK(sm_bad == 0, "softmax f32 fixed rows bit-exact vs golden");
+    CHECK(sm_nan_ok, "softmax f32 NaN row stays NaN at every position");
+    /* A NaN denominator is nonzero, so the row must not fall back to the
+     * denom == 0 branch and turn into finite values. */
+    int sm_row3_nan = 1;
+    for (int j = 0; j < SM_N; j++)
+        if (!isnan(sm_dst[3 * SM_N + j])) sm_row3_nan = 0;
+    CHECK(sm_row3_nan, "softmax f32 NaN sample poisons its whole row");
+    /* Finite rows: the outputs must sum to one (within fp32 rounding). */
+    int sm_sum_ok = 1;
+    for (int r = 0; r < SM_ROWS; r++) {
+        if (r == 3) continue; /* the NaN row has no finite sum */
+        float s = 0.0f;
+        for (int j = 0; j < SM_N; j++)
+            s += sm_dst[r * SM_N + j];
+        if (s <= 0.999f || s >= 1.001f) sm_sum_ok = 0;
+    }
+    CHECK(sm_sum_ok, "softmax f32 finite rows sum to one");
+    /* The constant rows are the uniform distribution 1 / axis_size. */
+    int sm_uniform_ok = 1;
+    for (int r = 0; r < 2; r++)
+        for (int j = 0; j < SM_N; j++)
+            if (sm_dst[r * SM_N + j] != 1.0f / (float)SM_N) sm_uniform_ok = 0;
+    CHECK(sm_uniform_ok, "softmax f32 constant rows are uniform");
+}
+
 /* --------------------------------------------------------------- main */
 
 /*
@@ -595,7 +688,7 @@ int main(int argc, char **argv) {
                     "[--dt=f32|f16|bf16|f8_e4m3|f8_e5m2|mxfp8e4m3|mxfp8e5m2|"
                     "nvfp4|mxfp4|s8|u8] "
                     "[--op=matmul|gemv|conv2d|inner_product|pooling|"
-                    "layer_norm|batch_norm]\n",
+                    "layer_norm|batch_norm|softmax]\n",
                     argv[0]);
             return 2;
         }
@@ -611,7 +704,7 @@ int main(int argc, char **argv) {
             fprintf(stderr,
                     "error: bad value for --op: '%s' "
                     "(want matmul, gemv, conv2d, inner_product, pooling, "
-                    "layer_norm or batch_norm)\n",
+                    "layer_norm, batch_norm or softmax)\n",
                     op_arg);
             return 2;
         }
@@ -1214,6 +1307,12 @@ int main(int argc, char **argv) {
         free(abh);
         free(bbh);
     }
+
+    /* Softmax fixed semantics section: constant, +-88 extreme and NaN rows,
+     * which the corpus fill cannot express. See softmax_fixed_section(). */
+    if (slot->op == RVCL_OP_SOFTMAX && !dt_only_f16 && !dt_only_bf16
+            && !dt_only_other && !dt_only_int)
+        softmax_fixed_section();
 
     /* ---- corpus batch (shape numerics; contract cases stay above) ---- */
     int batch_fail = 0;

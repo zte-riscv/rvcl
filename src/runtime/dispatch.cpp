@@ -105,8 +105,9 @@ static void result_unref(rvcl_dispatch_result_t *r);
  * One entry per operator: a request validator resolving the datatype/shape
  * filter inputs and a cache-key generator. The table is populated at
  * startup with one row per built-in operator; internal callers and tests
- * may append entries via rvcl_dispatch_register_op(). */
-#define RVCL_DISPATCH_MAX_OPS 8
+ * may append entries via rvcl_dispatch_register_op(), so the capacity keeps
+ * at least one slot free beyond the built-in rows. */
+#define RVCL_DISPATCH_MAX_OPS 9
 
 /* forward: the matmul entry's validator and key generator (defined in the
  * keys / request sections below) */
@@ -160,6 +161,13 @@ static uint32_t batch_norm_key_hash(const rvcl_op_desc_t *key);
 static int batch_norm_key_equal(
         const rvcl_op_desc_t *a, const rvcl_op_desc_t *b);
 
+/* forward: the softmax entry's validator and key generator (request / keys
+ * sections below) */
+static rvcl_status_t softmax_dims_validate(
+        const rvcl_op_desc_t *od, rvcl_dispatch_filter_t *out);
+static uint32_t softmax_key_hash(const rvcl_op_desc_t *key);
+static int softmax_key_equal(const rvcl_op_desc_t *a, const rvcl_op_desc_t *b);
+
 /* One row per built-in operator, in registration-order tie-break order. The
  * table is sized to the full capacity because rvcl_dispatch_register_op()
  * appends free entries (tests, internal callers) after the built-in rows:
@@ -181,13 +189,16 @@ static rvcl_dispatch_op_entry_t g_op_table[RVCL_DISPATCH_MAX_OPS] = {
                 layer_norm_key_equal},
         {RVCL_OP_BATCH_NORM, batch_norm_dims_validate, batch_norm_key_hash,
                 batch_norm_key_equal},
+        {RVCL_OP_SOFTMAX, softmax_dims_validate, softmax_key_hash,
+                softmax_key_equal},
 };
 
 /* Number of initializer rows, i.e. the built-in operators. */
-static constexpr int RVCL_DISPATCH_BUILTIN_OPS = 7;
+static constexpr int RVCL_DISPATCH_BUILTIN_OPS = 8;
 
-static_assert(RVCL_DISPATCH_BUILTIN_OPS <= RVCL_DISPATCH_MAX_OPS,
-        "built-in operator rows must fit RVCL_DISPATCH_MAX_OPS");
+static_assert(RVCL_DISPATCH_BUILTIN_OPS < RVCL_DISPATCH_MAX_OPS,
+        "built-in operator rows must leave a slot free for "
+        "rvcl_dispatch_register_op");
 
 static int g_op_count = RVCL_DISPATCH_BUILTIN_OPS;
 
@@ -494,6 +505,41 @@ static uint32_t batch_norm_key_hash(const rvcl_op_desc_t *key) {
     h = hash_mix(h, float_bits(d->eps));
     h = hash_mix(h, (uint64_t)d->use_scale);
     h = hash_mix(h, (uint64_t)d->use_shift);
+    h = hash_mix(h, (uint64_t)(unsigned)d->dtype_a);
+    h = hash_mix(h, (uint64_t)(unsigned)d->dtype_b);
+    h = hash_mix(h, (uint64_t)(unsigned)d->dtype_acc);
+    h = hash_mix(h, (uint64_t)(unsigned)d->dtype_c);
+    h = hash_mix(h, (uint64_t)(unsigned)d->dtype_bias);
+    h = hash_mix(h, (uint64_t)d->quant.enabled);
+    h = hash_mix(h, float_bits(d->quant.scale_a));
+    h = hash_mix(h, float_bits(d->quant.scale_b));
+    h = hash_mix(h, float_bits(d->quant.scale_c));
+    h = hash_mix(h, (uint64_t)(unsigned)d->quant.zp_a);
+    h = hash_mix(h, (uint64_t)(unsigned)d->quant.zp_b);
+    h = hash_mix(h, (uint64_t)(unsigned)d->quant.zp_c);
+    return h;
+}
+
+static int softmax_key_equal(const rvcl_op_desc_t *a, const rvcl_op_desc_t *b) {
+    const rvcl_softmax_desc_t *x = &a->softmax;
+    const rvcl_softmax_desc_t *y = &b->softmax;
+    return x->rows == y->rows && x->axis_size == y->axis_size
+            && x->dtype_a == y->dtype_a && x->dtype_b == y->dtype_b
+            && x->dtype_acc == y->dtype_acc && x->dtype_c == y->dtype_c
+            && x->dtype_bias == y->dtype_bias
+            && x->quant.enabled == y->quant.enabled
+            && float_bits(x->quant.scale_a) == float_bits(y->quant.scale_a)
+            && float_bits(x->quant.scale_b) == float_bits(y->quant.scale_b)
+            && float_bits(x->quant.scale_c) == float_bits(y->quant.scale_c)
+            && x->quant.zp_a == y->quant.zp_a && x->quant.zp_b == y->quant.zp_b
+            && x->quant.zp_c == y->quant.zp_c;
+}
+
+static uint32_t softmax_key_hash(const rvcl_op_desc_t *key) {
+    const rvcl_softmax_desc_t *d = &key->softmax;
+    unsigned h = 2166136261u;
+    h = hash_mix(h, (uint64_t)d->rows);
+    h = hash_mix(h, (uint64_t)d->axis_size);
     h = hash_mix(h, (uint64_t)(unsigned)d->dtype_a);
     h = hash_mix(h, (uint64_t)(unsigned)d->dtype_b);
     h = hash_mix(h, (uint64_t)(unsigned)d->dtype_acc);
@@ -857,6 +903,38 @@ static rvcl_status_t batch_norm_dims_validate(
     return RVCL_SUCCESS;
 }
 
+/* The softmax op-table entry. The row view is m = rows (one work row per
+ * softmax row), n = axis_size and k = 1: each work row carries its own
+ * reduction and no reduction axis is splittable. A quantized request travels
+ * on to stage 2 like the other entries, where the RVCL_QUANT_NONE datatype
+ * filter drops every softmax kernel. */
+static rvcl_status_t softmax_dims_validate(
+        const rvcl_op_desc_t *od, rvcl_dispatch_filter_t *out) {
+    const rvcl_softmax_desc_t *d = &od->softmax;
+    if (d->rows <= 0 || d->axis_size <= 0) return RVCL_ERROR_INVALID_ARGUMENT;
+    /* Softmax has a single operand, so dtype_b carries no request meaning:
+     * AUTO is the "unused" marker and the operand's own dtype is accepted
+     * as its other spelling, while naming a third dtype is a caller error
+     * rather than a silently ignored field. */
+    if (d->dtype_b != RVCL_DTYPE_AUTO && d->dtype_b != d->dtype_a)
+        return RVCL_ERROR_INVALID_ARGUMENT;
+    const rvcl_status_t st = validate_dtype_tuple(
+            d->dtype_a, d->dtype_a, d->dtype_acc, d->dtype_c, d->dtype_bias);
+    if (st != RVCL_SUCCESS) return st;
+    out->m = d->rows;
+    out->n = d->axis_size;
+    out->k = 1;
+    out->dtype_a = d->dtype_a;
+    /* Normalize the unused request slot to A so the datatype filter's
+     * comparison against the kernel's declaration is well defined instead
+     * of never matching an AUTO request. */
+    out->dtype_b = d->dtype_a;
+    out->dtype_acc = resolve_acc(d->dtype_a, d->dtype_acc);
+    out->dtype_c = d->dtype_c;
+    out->quant_enabled = d->quant.enabled;
+    return RVCL_SUCCESS;
+}
+
 /* ------------------------------------------------------------- filters */
 /* Stages 2 and 5 consume the resolved filter inputs, so the pipeline body
  * stays operator-generic. */
@@ -1095,6 +1173,15 @@ rvcl_status_t rvcl_dispatch_batch_norm(
     if (!desc || !result) return RVCL_ERROR_INVALID_ARGUMENT;
     const rvcl_op_desc_t od = {.batch_norm = *desc};
     return rvcl_dispatch_op(RVCL_OP_BATCH_NORM, &od, result);
+}
+
+/* Public softmax entry: same generic pipeline keyed on the SOFTMAX op-table
+ * row. */
+rvcl_status_t rvcl_dispatch_softmax(
+        const rvcl_softmax_desc_t *desc, rvcl_dispatch_result_t **result) {
+    if (!desc || !result) return RVCL_ERROR_INVALID_ARGUMENT;
+    const rvcl_op_desc_t od = {.softmax = *desc};
+    return rvcl_dispatch_op(RVCL_OP_SOFTMAX, &od, result);
 }
 
 const char *rvcl_dispatch_kernel_name(const rvcl_dispatch_result_t *r) {

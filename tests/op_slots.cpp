@@ -25,6 +25,7 @@
 
 #include "op_slots.hpp"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,6 +158,20 @@ static int64_t bn_param_elems(const rvcl_op_desc_t *od) {
 static int64_t bn_out_elems(const rvcl_op_desc_t *od) {
     const rvcl_batch_norm_desc_t *d = &od->batch_norm;
     return d->mb * d->c * d->spatial;
+}
+
+static int64_t sm_a_elems(const rvcl_op_desc_t *od) {
+    return od->softmax.rows * od->softmax.axis_size;
+}
+/* No B operand, no bias and no parameter vectors: zero-length tensors, which
+ * the differential rig allocates as empty buffers and the row leaves out of
+ * the pack. */
+static int64_t sm_none_elems(const rvcl_op_desc_t *od) {
+    (void)od;
+    return 0;
+}
+static int64_t sm_out_elems(const rvcl_op_desc_t *od) {
+    return od->softmax.rows * od->softmax.axis_size;
 }
 
 /* ---------------------------------------------------------------- golden */
@@ -503,6 +518,50 @@ static void batch_norm_golden(const rvcl_op_desc_t *od, const void *a,
                 const float x = pool_sample_f32(op, row + (size_t)s * op->elt);
                 out[s] = fmaf(sm, x - m, sv);
             }
+        }
+    }
+}
+
+/* Softmax golden: an independent three-pass walk of the row in ascending c
+ * order, the oneDNN dense formula. max is seeded from -FLT_MAX and folded
+ * left to right; d = x - max; denom accumulates expf(d) left to right; the
+ * reciprocal is one division with the zero-denominator substitution; the
+ * write-back recomputes expf(d) and multiplies by it once. exp goes through
+ * libm expf, so the golden is the deterministic scalar reference the kernel
+ * is compared against. */
+static void softmax_golden(const rvcl_op_desc_t *od, const void *a,
+        const void *sa, const void *b, const void *sb, const float *bias,
+        float *c) {
+    (void)sa;
+    (void)sb;
+    (void)b;
+    (void)bias;
+    const rvcl_softmax_desc_t *d = &od->softmax;
+    const dtype_ops_t *op = dtype_ops_for(d->dtype_a);
+    const int64_t n = d->axis_size;
+    const uint8_t *src = (const uint8_t *)a;
+    if (n <= 0 || d->rows <= 0) return;
+
+    for (int64_t r = 0; r < d->rows; r++) {
+        const uint8_t *row = src + (size_t)r * (size_t)n * op->elt;
+        float *out = c + (size_t)r * (size_t)n;
+
+        float max = -FLT_MAX;
+        for (int64_t i = 0; i < n; i++) {
+            const float x = pool_sample_f32(op, row + (size_t)i * op->elt);
+            if (x > max) max = x;
+        }
+
+        float denom = 0.0f;
+        for (int64_t i = 0; i < n; i++) {
+            const float x = pool_sample_f32(op, row + (size_t)i * op->elt);
+            denom += expf(x - max);
+        }
+
+        const float inv = denom != 0.0f ? 1.0f / denom : 1.0f;
+        for (int64_t i = 0; i < n; i++) {
+            const float x = pool_sample_f32(op, row + (size_t)i * op->elt);
+            out[i] = expf(x - max) * inv;
         }
     }
 }
@@ -921,6 +980,66 @@ static rvcl_status_t batch_norm_build_desc(rvcl_op_desc_t *od, int64_t m,
     return RVCL_SUCCESS;
 }
 
+/* Softmax params lexer: a fixed-order run of <key><decimal> fields, keys
+ * "rows" then "ax" (both required): the number of rows and the softmax axis
+ * width. A key out of order, repeated, unknown or missing is an error. */
+static rvcl_status_t softmax_build_desc(rvcl_op_desc_t *od, int64_t m,
+        int64_t n, int64_t k, const char *params, rvcl_dtype_t da,
+        rvcl_dtype_t db, rvcl_dtype_t dacc, rvcl_dtype_t dc,
+        rvcl_dtype_t dbias) {
+    rvcl_softmax_desc_t d = {};
+    d.dtype_a = da;
+    /* No B operand and no bias: the request-side "unset" marker, which is
+     * also what the kernel's tuple check accepts. */
+    d.dtype_b = RVCL_DTYPE_AUTO;
+    d.dtype_acc = dacc;
+    d.dtype_c = dc;
+    d.dtype_bias = RVCL_DTYPE_AUTO;
+    (void)db;
+    (void)dbias;
+
+    int64_t rows = 0, axis = 0;
+    const struct {
+        const char *key;
+        int64_t *dst;
+        int required;
+    } fields[] = {
+            {"rows", &rows, 1},
+            {"ax", &axis, 1},
+    };
+    const int nfields = (int)(sizeof(fields) / sizeof(fields[0]));
+    const char *p = params ? params : "";
+    int next = 0;
+    while (*p) {
+        int matched = -1;
+        for (int i = next; i < nfields; i++)
+            if (!strncmp(p, fields[i].key, strlen(fields[i].key))) {
+                matched = i;
+                break;
+            }
+        if (matched < 0) return RVCL_ERROR_INVALID_ARGUMENT;
+        int ok = 1;
+        const int64_t v = pool_param_value(&p, fields[matched].key, &ok);
+        if (!ok) return RVCL_ERROR_INVALID_ARGUMENT;
+        *fields[matched].dst = v;
+        next = matched + 1;
+    }
+    for (int i = 0; i < nfields; i++)
+        if (fields[i].required && *fields[i].dst == 0)
+            return RVCL_ERROR_INVALID_ARGUMENT;
+
+    d.rows = rows;
+    d.axis_size = axis;
+
+    /* The corpus triple is the row view (m = rows, n = axis_size, k = 1); a
+     * mismatch between the two columns is a corpus typo. */
+    if (d.rows != m || d.axis_size != n || k != 1)
+        return RVCL_ERROR_INVALID_ARGUMENT;
+
+    od->softmax = d;
+    return RVCL_SUCCESS;
+}
+
 /* The rig's generic fill produces [-0.5, 0.5); a variance in that range is
  * negative and its sqrt is NaN. Map the variance slice [c, 2c) to
  * [0.5, 1.0) so the input contract (variance >= 0) holds before the golden
@@ -1294,6 +1413,36 @@ static void batch_norm_pack_setup(rvcl_tensor_pack_t *pack,
     }
 }
 
+/* src [rows][ax] in the case dtype, fp32 dst [rows][ax]; no B, no bias and
+ * no parameter vectors. */
+static void softmax_pack_setup(rvcl_tensor_pack_t *pack,
+        const rvcl_op_desc_t *od, const void *a, const void *sa, const void *b,
+        const void *sb, const float *bias, float *c, rvcl_tensor_t *ta,
+        rvcl_tensor_t *tsa, rvcl_tensor_t *tb, rvcl_tensor_t *tsb,
+        rvcl_tensor_t *tc, rvcl_tensor_t *tbias) {
+    (void)sa;
+    (void)sb;
+    (void)b;
+    (void)tb;
+    (void)tsa;
+    (void)tsb;
+    (void)bias;
+    (void)tbias;
+    const rvcl_softmax_desc_t *d = &od->softmax;
+
+    rvcl_tensor_desc_t td = {.ndims = 2,
+            .dims = {d->rows, d->axis_size},
+            .strides = {d->axis_size, 1},
+            .dtype = d->dtype_a};
+    rvcl_tensor_init(ta, &td, (void *)a);
+
+    td.dtype = d->dtype_c;
+    rvcl_tensor_init(tc, &td, c);
+
+    rvcl_tensor_pack_add(pack, RVCL_TENSOR_SRC_A, ta);
+    rvcl_tensor_pack_add_out(pack, RVCL_TENSOR_DST, tc);
+}
+
 /* -------------------------------------------------------- full ranges */
 
 static rvcl_work_range_t matmul_full_range(const rvcl_op_desc_t *od) {
@@ -1336,6 +1485,12 @@ static rvcl_work_range_t batch_norm_full_range(const rvcl_op_desc_t *od) {
     return rvcl_work_range_full(d->c, d->mb * d->spatial, 1);
 }
 
+/* One work row per softmax row: the whole axis, k = 1. */
+static rvcl_work_range_t softmax_full_range(const rvcl_op_desc_t *od) {
+    const rvcl_softmax_desc_t *d = &od->softmax;
+    return rvcl_work_range_full(d->rows, d->axis_size, 1);
+}
+
 /* --------------------------------------------------------- out widths */
 
 static int64_t matmul_out_width(const rvcl_op_desc_t *od) {
@@ -1359,6 +1514,10 @@ static int64_t layer_norm_out_width(const rvcl_op_desc_t *od) {
 }
 static int64_t batch_norm_out_width(const rvcl_op_desc_t *od) {
     return od->batch_norm.spatial;
+}
+
+static int64_t softmax_out_width(const rvcl_op_desc_t *od) {
+    return od->softmax.axis_size;
 }
 
 /* ------------------------------------------------------ shared run rig */
@@ -1521,6 +1680,30 @@ static rvcl_status_t batch_norm_run_dispatch(const rvcl_op_desc_t *od,
     return st;
 }
 
+/* Softmax routes through the public dispatch entry, like the other row-wise
+ * operators: the entry is what a user calls and it resolves the same row. */
+static rvcl_status_t softmax_run_dispatch(const rvcl_op_desc_t *od,
+        const void *a, const void *sa, const void *b, const void *sb,
+        const float *bias, float *c) {
+    (void)sa;
+    (void)sb;
+    (void)b;
+    rvcl_dispatch_result_t *r = NULL;
+    rvcl_status_t st = rvcl_dispatch_softmax(&od->softmax, &r);
+    if (st != RVCL_SUCCESS || !r) return st;
+
+    const op_slot_t *slot = op_slot_for(RVCL_OP_SOFTMAX);
+    rvcl_tensor_t ta, tb, tc, tbias, tsa, tsb;
+    rvcl_tensor_pack_t pack;
+    rvcl_tensor_pack_init(&pack);
+    slot->pack_setup(&pack, od, a, sa, b, sb, bias, c, &ta, &tsa, &tb, &tsb,
+            &tc, &tbias);
+    const rvcl_work_range_t full = slot->full_range(od);
+    st = rvcl_kernel_run(rvcl_dispatch_kernel(r), &pack, &full);
+    rvcl_dispatch_release(r);
+    return st;
+}
+
 /* ----------------------------------------------------------- run named */
 
 /* Runs a named kernel by direct factory use (bypasses dispatch selection
@@ -1642,6 +1825,14 @@ static rvcl_status_t batch_norm_run_named(const char *name,
             sb, bias, c, r_m0, r_m1);
 }
 
+static rvcl_status_t softmax_run_named(const char *name,
+        const rvcl_op_desc_t *od, const void *a, const void *sa, const void *b,
+        const void *sb, const float *bias, float *c, int64_t r_m0,
+        int64_t r_m1) {
+    return run_named_impl(op_slot_for(RVCL_OP_SOFTMAX), name, od, a, sa, b, sb,
+            bias, c, r_m0, r_m1);
+}
+
 /* ---------------------------------------------------------------- table */
 
 static const rvcl_dtype_t k_matmul_dtypes[] = {RVCL_DTYPE_FP32, RVCL_DTYPE_FP16,
@@ -1664,6 +1855,9 @@ static const rvcl_dtype_t k_layer_norm_dtypes[]
         = {RVCL_DTYPE_FP32, RVCL_DTYPE_FP16, RVCL_DTYPE_BF16, RVCL_DTYPE_AUTO};
 
 static const rvcl_dtype_t k_batch_norm_dtypes[]
+        = {RVCL_DTYPE_FP32, RVCL_DTYPE_FP16, RVCL_DTYPE_BF16, RVCL_DTYPE_AUTO};
+
+static const rvcl_dtype_t k_softmax_dtypes[]
         = {RVCL_DTYPE_FP32, RVCL_DTYPE_FP16, RVCL_DTYPE_BF16, RVCL_DTYPE_AUTO};
 
 static const op_slot_t k_op_slots[] = {
@@ -1805,6 +1999,26 @@ static const op_slot_t k_op_slots[] = {
                 .can_timing = 0,
                 /* map the variance slice into the sqrt domain */
                 .params_init = batch_norm_params_init,
+        },
+        {
+                .name = "softmax",
+                .op = RVCL_OP_SOFTMAX,
+                .dtypes = k_softmax_dtypes,
+                .a_elems = sm_a_elems,
+                .b_elems = sm_none_elems,
+                .bias_elems = sm_none_elems,
+                .out_elems = sm_out_elems,
+                .golden = softmax_golden,
+                .build_desc = softmax_build_desc,
+                .pack_setup = softmax_pack_setup,
+                .full_range = softmax_full_range,
+                .out_width = softmax_out_width,
+                .run_dispatch = softmax_run_dispatch,
+                .run_named = softmax_run_named,
+                /* the row walk is the only execution path: no separate
+                 * micro-kernel to time. */
+                .can_timing = 0,
+                .params_init = NULL,
         },
 };
 

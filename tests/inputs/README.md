@@ -31,6 +31,9 @@ tests/inputs/
 ├── batch_norm/              # params column carries mb/c/spatial/eps/scale/shift flags
 │   ├── test_batch_norm_smoke # PR gate set (8 cases: shape x optional params)
 │   └── test_batch_norm_ci    # CI set (36 cases)
+├── softmax/                 # params column carries rows/axis_size
+│   ├── test_softmax_smoke   # PR gate set (8 cases: row shape x axis tail)
+│   └── test_softmax_ci      # CI set (30 cases)
 └── <op>/ …                  # new operator = new directory (v0.5+, follows the library)
 ```
 
@@ -225,6 +228,37 @@ vector length alone: the corpus covers spatial tail widths (1, 3, 5, 7, 9,
 64, 128 and 512), the channel scan, the batch scan, both eps values the corpus
 uses (0 and 1e-5) and all four `use_scale` x `use_shift` combinations. The
 `spatial = 1` degenerate case is covered.
+
+**softmax** — the required row shape, both keys mandatory, each
+`<key><decimal>`:
+
+```ebnf
+softmax_params := 'rows' dec 'ax' dec ;
+```
+
+`rows` is the number of independent rows and `ax` the softmax axis width;
+both are required. Keys must appear in this order, at most once each; an
+unknown, out-of-order, repeated or missing key is an error. The shape and
+params columns must agree on the row view (one work row per softmax row):
+
+```text
+M = rows      N = axis_size      K = 1
+```
+
+`--dt` for softmax: `f32`, `f16` and `bf16`, inputs in the case dtype and
+accumulation and output always fp32 (exact up-conversion). Like pooling,
+layer_norm and batch_norm there is no JIT micro-kernel, so no forced-path
+targets are registered and per-kernel coverage comes from `run_named` inside
+the differential. The kernel packs nothing and allocates no workspace: it
+reads the row, takes the ordered maximum, sums the ordered denominator and
+recomputes the exponential in the write-back, so the tail family is about the
+vector length alone: the corpus covers axis tail widths (1, 2, 3, 5, 7, 9, 13,
+17, 31, 33, 65, 127, 129, 255, 257, 1023, 1000, 2047, next to the exact
+multiples 8, 16, 32, 64, 96, 128 and 512), the rows scan and the
+single-element row. Constant, extreme (+-88) and NaN rows cannot be expressed
+by the corpus fill (a uniform LCG in [-0.5, 0.5)) and live in the
+differential's fixed softmax semantics section instead; the fp32 comparison
+there is bit-exact and NaN-aware.
 
 ## Semantics
 

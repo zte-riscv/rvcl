@@ -104,7 +104,7 @@ typedef void (*op_slot_params_init_fn)(const rvcl_op_desc_t *od, float *params);
 
 typedef struct {
     /* Corpus directory / CLI operator name ("matmul", "gemv", "conv2d",
-     * "inner_product", "pooling", "layer_norm", "batch_norm"). */
+     * "inner_product", "pooling", "layer_norm", "batch_norm", "softmax"). */
     const char *name;
     rvcl_operation_t op;
     /* Supported test dtypes, RVCL_DTYPE_AUTO-terminated. */

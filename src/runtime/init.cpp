@@ -67,6 +67,10 @@ rvcl_status_t rvcl_rvv_register_layer_norm_portable(void);
  * sweep, generic + portable entries, same ordering habit. */
 rvcl_status_t rvcl_rvv_register_batch_norm(void);
 rvcl_status_t rvcl_rvv_register_batch_norm_portable(void);
+/* rvv softmax: row-wise ordered reduction, generic + portable entries, same
+ * ordering habit. */
+rvcl_status_t rvcl_rvv_register_softmax(void);
+rvcl_status_t rvcl_rvv_register_softmax_portable(void);
 /* ime/vme/ame backends: experimental, land in v0.2/v0.3 */
 /* ime backend: f16 matrix-extension GEMM. Registers before RVV so that
  * equal-cost ties resolve to the more specialized entry, and contributes
@@ -131,6 +135,11 @@ static rvcl_status_t register_all(void) {
     st = rvcl_rvv_register_batch_norm();
     if (st != RVCL_SUCCESS) return st;
     st = rvcl_rvv_register_batch_norm_portable();
+    if (st != RVCL_SUCCESS) return st;
+    /* Softmax generic + portable entries. */
+    st = rvcl_rvv_register_softmax();
+    if (st != RVCL_SUCCESS) return st;
+    st = rvcl_rvv_register_softmax_portable();
     if (st != RVCL_SUCCESS) return st;
 #endif
     /* GEMV golden fallback, before the matmul fallback (same family). */
