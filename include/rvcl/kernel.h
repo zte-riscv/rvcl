@@ -321,6 +321,40 @@ typedef struct {
     rvcl_quant_ctx_t quant; /* zero-init for non-quantized */
 } rvcl_layer_norm_desc_t;
 
+/*
+ * Inference-mode batch normalization of a plain NCHW [mb][c][spatial]
+ * tensor, where spatial folds the remaining dimensions (H*W for images, the
+ * sequence length for activations):
+ *   sm[c] = scale[c] / sqrt(variance[c] + eps)
+ *   sv[c] = shift[c]
+ *   y[mb][c][s] = sm[c] * (x[mb][c][s] - mean[c]) + sv[c]
+ * The statistics are inputs, not produced: mean and variance are length-c
+ * vectors carried on the STAT_MEAN / STAT_VARIANCE slots, and scale and
+ * shift are optional length-c vectors on STAT_SCALE / STAT_SHIFT selected by
+ * use_scale / use_shift (a missing one is the constant 1 or 0). The caller
+ * must supply variance >= 0 and variance + eps > 0; a negative variance or a
+ * non-positive denominator produces NaN and is a caller error (validate()
+ * rejects a negative eps but does not inspect the variance values). src uses
+ * dtype_a, dst is fp32 and the accumulation is fp32, so the up-conversion of
+ * a narrow input is exact. Training mode, running-stat updates and fused
+ * activations are out of scope. Quantization is not part of the v0.x
+ * BATCH_NORM path: validate() rejects a quantized request.
+ */
+typedef struct {
+    int64_t mb; /* batch size */
+    int64_t c; /* channels (the normalized axis, one length-c stat vector) */
+    int64_t spatial; /* elements per channel per batch item */
+    float eps; /* added to the variance under the square root */
+    int use_scale; /* 1 = read the STAT_SCALE slot, 0 = scale is 1 */
+    int use_shift; /* 1 = read the STAT_SHIFT slot, 0 = shift is 0 */
+    rvcl_dtype_t dtype_a, dtype_b, dtype_acc, dtype_c;
+    /* Batch norm has no bias term of its own (shift is the per-channel
+     * addend): this stays RVCL_DTYPE_AUTO and validate() rejects a request
+     * that names one. */
+    rvcl_dtype_t dtype_bias;
+    rvcl_quant_ctx_t quant; /* zero-init for non-quantized */
+} rvcl_batch_norm_desc_t;
+
 typedef union rvcl_op_desc {
     rvcl_matmul_desc_t matmul;
     rvcl_gemv_desc_t gemv;
@@ -328,6 +362,7 @@ typedef union rvcl_op_desc {
     rvcl_inner_product_desc_t inner_product;
     rvcl_pooling_desc_t pooling;
     rvcl_layer_norm_desc_t layer_norm;
+    rvcl_batch_norm_desc_t batch_norm;
 } rvcl_op_desc_t;
 
 /* ------------------------------------------------------------ kernel vtable */

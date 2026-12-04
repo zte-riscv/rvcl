@@ -80,6 +80,13 @@ RVCL_API rvcl_status_t rvcl_dispatch_pooling(
 RVCL_API rvcl_status_t rvcl_dispatch_layer_norm(
         const rvcl_layer_norm_desc_t *desc, rvcl_dispatch_result_t **result);
 
+/* Same pipeline keyed on the BATCH_NORM op-table row. The shape stage sees
+ * the row view of the normalization: m = c (one work row per channel),
+ * n = mb*spatial, k = 1 (each channel carries its own element sweep and no
+ * reduction axis is splittable). */
+RVCL_API rvcl_status_t rvcl_dispatch_batch_norm(
+        const rvcl_batch_norm_desc_t *desc, rvcl_dispatch_result_t **result);
+
 /* Kernel name of the selection (for verbose / tests). */
 RVCL_API const char *rvcl_dispatch_kernel_name(const rvcl_dispatch_result_t *r);
 

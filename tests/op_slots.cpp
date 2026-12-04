@@ -144,6 +144,21 @@ static int64_t ln_out_elems(const rvcl_op_desc_t *od) {
     return od->layer_norm.rows * od->layer_norm.norm_size;
 }
 
+static int64_t bn_a_elems(const rvcl_op_desc_t *od) {
+    const rvcl_batch_norm_desc_t *d = &od->batch_norm;
+    return d->mb * d->c * d->spatial;
+}
+/* No B operand. The four length-c stat vectors share the rig's fp32
+ * parameter buffer as four consecutive c-sized slices: mean, variance,
+ * scale, shift. */
+static int64_t bn_param_elems(const rvcl_op_desc_t *od) {
+    return od->batch_norm.c * 4;
+}
+static int64_t bn_out_elems(const rvcl_op_desc_t *od) {
+    const rvcl_batch_norm_desc_t *d = &od->batch_norm;
+    return d->mb * d->c * d->spatial;
+}
+
 /* ---------------------------------------------------------------- golden */
 
 static void matmul_golden(const rvcl_op_desc_t *od, const void *a,
@@ -441,6 +456,53 @@ static void layer_norm_golden(const rvcl_op_desc_t *od, const void *a,
             const float dev
                     = pool_sample_f32(op, row + (size_t)i * op->elt) - mean;
             out[i] = fmaf(sm, dev, sh);
+        }
+    }
+}
+
+/* Batch norm golden: an independent per-channel walk of the NCHW source in
+ * ascending (batch, spatial) order. sm = scale / sqrt(var + eps) is one
+ * division per channel and the element update is one fused multiply-add,
+ * fmaf(sm, x - mean, sv), matching the kernel's grouping. sqrt goes through
+ * libm sqrtf. The rig's fp32 parameter buffer carries the four length-c
+ * stat vectors as consecutive slices: mean, variance, scale, shift. */
+static void batch_norm_golden(const rvcl_op_desc_t *od, const void *a,
+        const void *sa, const void *b, const void *sb, const float *bias,
+        float *c) {
+    (void)sa;
+    (void)sb;
+    (void)b;
+    const rvcl_batch_norm_desc_t *d = &od->batch_norm;
+    const dtype_ops_t *op = dtype_ops_for(d->dtype_a);
+    const int64_t nc = d->c, sp = d->spatial, mb = d->mb;
+    if (nc <= 0 || sp <= 0 || mb <= 0) return;
+    /* The four stat slices always come from the rig's parameter buffer; a
+     * missing one is not a case this golden can describe. */
+    if (!bias) return;
+    const uint8_t *src = (const uint8_t *)a;
+    /* The four slices are read only when the case asks for the optional
+     * two and the buffer that carries them exists, which is exactly the
+     * pair of slots pack_setup binds: a flag without a buffer imports
+     * nothing and the kernel substitutes the constant, so the golden must
+     * do the same. */
+    const float *mean = bias;
+    const float *var = bias + nc;
+    const float *scale = (d->use_scale && bias) ? bias + 2 * nc : NULL;
+    const float *shift = (d->use_shift && bias) ? bias + 3 * nc : NULL;
+
+    for (int64_t ch = 0; ch < nc; ch++) {
+        const float denom = sqrtf(var[ch] + d->eps);
+        const float sm = scale ? scale[ch] / denom : 1.0f / denom;
+        const float sv = shift ? shift[ch] : 0.0f;
+        const float m = mean[ch];
+        for (int64_t bi = 0; bi < mb; bi++) {
+            const int64_t base = (bi * nc + ch) * sp;
+            const uint8_t *row = src + (size_t)base * op->elt;
+            float *out = c + (size_t)base;
+            for (int64_t s = 0; s < sp; s++) {
+                const float x = pool_sample_f32(op, row + (size_t)s * op->elt);
+                out[s] = fmaf(sm, x - m, sv);
+            }
         }
     }
 }
@@ -777,6 +839,101 @@ static rvcl_status_t layer_norm_build_desc(rvcl_op_desc_t *od, int64_t m,
     return RVCL_SUCCESS;
 }
 
+/* Batch norm params lexer: a fixed-order run of <key><decimal> fields, keys
+ * "mb","c","sp" (required) then the optional "e" (eps x 1e9, an integer so
+ * the value fits the column's [a-z0-9:] alphabet), "sc" and "sh" (1/0 flags
+ * for use_scale / use_shift; defaults 0). A key out of order, repeated,
+ * unknown or missing is an error. eps is decoded as e * 1e-9f, so e0 is 0
+ * and e10000 is 1e-5. */
+static rvcl_status_t batch_norm_build_desc(rvcl_op_desc_t *od, int64_t m,
+        int64_t n, int64_t k, const char *params, rvcl_dtype_t da,
+        rvcl_dtype_t db, rvcl_dtype_t dacc, rvcl_dtype_t dc,
+        rvcl_dtype_t dbias) {
+    rvcl_batch_norm_desc_t d = {};
+    d.dtype_a = da;
+    /* No B operand and no bias: the request-side "unset" marker, which is
+     * also what the kernel's tuple check accepts. */
+    d.dtype_b = RVCL_DTYPE_AUTO;
+    d.dtype_acc = dacc;
+    d.dtype_c = dc;
+    d.dtype_bias = RVCL_DTYPE_AUTO;
+    (void)db;
+    (void)dbias;
+
+    /* Every field lands in an int64_t first, so one uniform key table
+     * covers the sizes and the flags without a per-field pointer type. */
+    int64_t mb = 0, c = 0, spatial = 0, eps_e9 = 0, use_scale = 0,
+            use_shift = 0;
+    const struct {
+        const char *key;
+        int64_t *dst;
+        int required;
+    } fields[] = {
+            {"mb", &mb, 1},
+            {"c", &c, 1},
+            {"sp", &spatial, 1},
+            {"e", &eps_e9, 0},
+            {"sc", &use_scale, 0},
+            {"sh", &use_shift, 0},
+    };
+    const int nfields = (int)(sizeof(fields) / sizeof(fields[0]));
+    const char *p = params ? params : "";
+    int next = 0;
+    while (*p) {
+        int matched = -1;
+        for (int i = next; i < nfields; i++)
+            if (!strncmp(p, fields[i].key, strlen(fields[i].key))) {
+                matched = i;
+                break;
+            }
+        if (matched < 0) return RVCL_ERROR_INVALID_ARGUMENT;
+        int ok = 1;
+        const int64_t v = pool_param_value(&p, fields[matched].key, &ok);
+        if (!ok) return RVCL_ERROR_INVALID_ARGUMENT;
+        *fields[matched].dst = v;
+        next = matched + 1;
+    }
+    for (int i = 0; i < nfields; i++)
+        if (fields[i].required && *fields[i].dst == 0)
+            return RVCL_ERROR_INVALID_ARGUMENT;
+    /* The flags are booleans and eps must stay under the square root's
+     * domain, so an out-of-range column is a corpus error. */
+    if ((use_scale != 0 && use_scale != 1) || (use_shift != 0 && use_shift != 1)
+            || eps_e9 > 1000000000)
+        return RVCL_ERROR_INVALID_ARGUMENT;
+
+    d.mb = mb;
+    d.c = c;
+    d.spatial = spatial;
+    /* The scale is applied in double so the usual values land on their
+     * nearest fp32: e0 is 0 and e10000 is 1e-5, not 10000 times the
+     * rounded 1e-9f. */
+    d.eps = (float)((double)eps_e9 * 1e-9);
+    d.use_scale = (int)use_scale;
+    d.use_shift = (int)use_shift;
+
+    /* The corpus triple is the row view (m = c, n = mb*spatial, k = 1); a
+     * mismatch between the two columns is a corpus typo. */
+    if (d.c != m || d.mb * d.spatial != n || k != 1)
+        return RVCL_ERROR_INVALID_ARGUMENT;
+
+    od->batch_norm = d;
+    return RVCL_SUCCESS;
+}
+
+/* The rig's generic fill produces [-0.5, 0.5); a variance in that range is
+ * negative and its sqrt is NaN. Map the variance slice [c, 2c) to
+ * [0.5, 1.0) so the input contract (variance >= 0) holds before the golden
+ * and pack_setup read the same buffer; mean, scale and shift keep their
+ * values. This is the row's own domain fixup, not an operator branch in the
+ * shared rig. */
+static void batch_norm_params_init(const rvcl_op_desc_t *od, float *params) {
+    const rvcl_batch_norm_desc_t *d = &od->batch_norm;
+    float *var = params + d->c;
+    for (int64_t i = 0; i < d->c; i++)
+        var[i] = 0.5f + fabsf(var[i]);
+}
+
 /* Inner product: the descriptor already is the corpus triple's GEMM
  * projection (mb = m, oc = n, k = k), so a params column on an
  * inner_product case is a corpus error. */
@@ -1090,6 +1247,53 @@ static void layer_norm_pack_setup(rvcl_tensor_pack_t *pack,
     }
 }
 
+/* src NCHW [mb][c][sp] in the case dtype, fp32 dst of the same shape; the
+ * four stat vectors live in the rig's fp32 bias buffer as four c-sized
+ * slices (mean, variance, scale, shift), so the golden and the pack read
+ * the same buffer through the same layout. mean and variance are always
+ * bound; a scale/shift flag the case leaves off imports no tensor, which is
+ * the constant the kernel substitutes. */
+static void batch_norm_pack_setup(rvcl_tensor_pack_t *pack,
+        const rvcl_op_desc_t *od, const void *a, const void *sa, const void *b,
+        const void *sb, const float *bias, float *c, rvcl_tensor_t *ta,
+        rvcl_tensor_t *tsa, rvcl_tensor_t *tb, rvcl_tensor_t *tsb,
+        rvcl_tensor_t *tc, rvcl_tensor_t *tbias) {
+    (void)sa;
+    (void)sb;
+    (void)b;
+    const rvcl_batch_norm_desc_t *d = &od->batch_norm;
+
+    rvcl_tensor_desc_t td = {.ndims = 3,
+            .dims = {d->mb, d->c, d->spatial},
+            .strides = {d->c * d->spatial, d->spatial, 1},
+            .dtype = d->dtype_a};
+    rvcl_tensor_init(ta, &td, (void *)a);
+
+    td.dtype = d->dtype_c;
+    rvcl_tensor_init(tc, &td, c);
+
+    rvcl_tensor_pack_add(pack, RVCL_TENSOR_SRC_A, ta);
+    rvcl_tensor_pack_add_out(pack, RVCL_TENSOR_DST, tc);
+
+    rvcl_tensor_desc_t pd = {.ndims = 1,
+            .dims = {d->c},
+            .strides = {1},
+            .dtype = RVCL_DTYPE_FP32};
+    /* mean and variance are inputs and always live. */
+    rvcl_tensor_init(tsa, &pd, (void *)bias);
+    rvcl_tensor_pack_add(pack, RVCL_TENSOR_STAT_MEAN, tsa);
+    rvcl_tensor_init(tb, &pd, (void *)(bias + d->c));
+    rvcl_tensor_pack_add(pack, RVCL_TENSOR_STAT_VARIANCE, tb);
+    if (d->use_scale && bias) {
+        rvcl_tensor_init(tsb, &pd, (void *)(bias + 2 * d->c));
+        rvcl_tensor_pack_add(pack, RVCL_TENSOR_STAT_SCALE, tsb);
+    }
+    if (d->use_shift && bias) {
+        rvcl_tensor_init(tbias, &pd, (void *)(bias + 3 * d->c));
+        rvcl_tensor_pack_add(pack, RVCL_TENSOR_STAT_SHIFT, tbias);
+    }
+}
+
 /* -------------------------------------------------------- full ranges */
 
 static rvcl_work_range_t matmul_full_range(const rvcl_op_desc_t *od) {
@@ -1126,6 +1330,12 @@ static rvcl_work_range_t layer_norm_full_range(const rvcl_op_desc_t *od) {
     return rvcl_work_range_full(d->rows, d->norm_size, 1);
 }
 
+/* One work row per channel: the whole batch*spatial sweep, k = 1. */
+static rvcl_work_range_t batch_norm_full_range(const rvcl_op_desc_t *od) {
+    const rvcl_batch_norm_desc_t *d = &od->batch_norm;
+    return rvcl_work_range_full(d->c, d->mb * d->spatial, 1);
+}
+
 /* --------------------------------------------------------- out widths */
 
 static int64_t matmul_out_width(const rvcl_op_desc_t *od) {
@@ -1146,6 +1356,9 @@ static int64_t inner_product_out_width(const rvcl_op_desc_t *od) {
 }
 static int64_t layer_norm_out_width(const rvcl_op_desc_t *od) {
     return od->layer_norm.norm_size;
+}
+static int64_t batch_norm_out_width(const rvcl_op_desc_t *od) {
+    return od->batch_norm.spatial;
 }
 
 /* ------------------------------------------------------ shared run rig */
@@ -1284,6 +1497,30 @@ static rvcl_status_t layer_norm_run_dispatch(const rvcl_op_desc_t *od,
     return st;
 }
 
+/* Batch norm routes through the public dispatch entry, like pooling: the
+ * entry is what a user calls and it resolves the same row. */
+static rvcl_status_t batch_norm_run_dispatch(const rvcl_op_desc_t *od,
+        const void *a, const void *sa, const void *b, const void *sb,
+        const float *bias, float *c) {
+    (void)sa;
+    (void)sb;
+    (void)b;
+    rvcl_dispatch_result_t *r = NULL;
+    rvcl_status_t st = rvcl_dispatch_batch_norm(&od->batch_norm, &r);
+    if (st != RVCL_SUCCESS || !r) return st;
+
+    const op_slot_t *slot = op_slot_for(RVCL_OP_BATCH_NORM);
+    rvcl_tensor_t ta, tb, tc, tbias, tsa, tsb;
+    rvcl_tensor_pack_t pack;
+    rvcl_tensor_pack_init(&pack);
+    slot->pack_setup(&pack, od, a, sa, b, sb, bias, c, &ta, &tsa, &tb, &tsb,
+            &tc, &tbias);
+    const rvcl_work_range_t full = slot->full_range(od);
+    st = rvcl_kernel_run(rvcl_dispatch_kernel(r), &pack, &full);
+    rvcl_dispatch_release(r);
+    return st;
+}
+
 /* ----------------------------------------------------------- run named */
 
 /* Runs a named kernel by direct factory use (bypasses dispatch selection
@@ -1397,6 +1634,14 @@ static rvcl_status_t layer_norm_run_named(const char *name,
             sb, bias, c, r_m0, r_m1);
 }
 
+static rvcl_status_t batch_norm_run_named(const char *name,
+        const rvcl_op_desc_t *od, const void *a, const void *sa, const void *b,
+        const void *sb, const float *bias, float *c, int64_t r_m0,
+        int64_t r_m1) {
+    return run_named_impl(op_slot_for(RVCL_OP_BATCH_NORM), name, od, a, sa, b,
+            sb, bias, c, r_m0, r_m1);
+}
+
 /* ---------------------------------------------------------------- table */
 
 static const rvcl_dtype_t k_matmul_dtypes[] = {RVCL_DTYPE_FP32, RVCL_DTYPE_FP16,
@@ -1418,6 +1663,9 @@ static const rvcl_dtype_t k_pooling_dtypes[]
 static const rvcl_dtype_t k_layer_norm_dtypes[]
         = {RVCL_DTYPE_FP32, RVCL_DTYPE_FP16, RVCL_DTYPE_BF16, RVCL_DTYPE_AUTO};
 
+static const rvcl_dtype_t k_batch_norm_dtypes[]
+        = {RVCL_DTYPE_FP32, RVCL_DTYPE_FP16, RVCL_DTYPE_BF16, RVCL_DTYPE_AUTO};
+
 static const op_slot_t k_op_slots[] = {
         {
                 .name = "matmul",
@@ -1435,6 +1683,7 @@ static const op_slot_t k_op_slots[] = {
                 .run_dispatch = matmul_run_dispatch,
                 .run_named = matmul_run_named,
                 .can_timing = 1,
+                .params_init = NULL,
         },
         {
                 .name = "gemv",
@@ -1452,6 +1701,7 @@ static const op_slot_t k_op_slots[] = {
                 .run_dispatch = gemv_run_dispatch,
                 .run_named = gemv_run_named,
                 .can_timing = 0,
+                .params_init = NULL,
         },
         {
                 .name = "conv2d",
@@ -1471,6 +1721,7 @@ static const op_slot_t k_op_slots[] = {
                 /* im2col + GEMM has no micro-kernel-only timing path (the
                  * band staging is part of every run). */
                 .can_timing = 0,
+                .params_init = NULL,
         },
         {
                 .name = "inner_product",
@@ -1490,6 +1741,7 @@ static const op_slot_t k_op_slots[] = {
                 /* transposing pack + GEMM has no micro-kernel-only timing
                  * path (the pack is part of every run). */
                 .can_timing = 0,
+                .params_init = NULL,
         },
         {
                 .name = "pooling",
@@ -1509,6 +1761,7 @@ static const op_slot_t k_op_slots[] = {
                 /* the row walk is the only execution path: no separate
                  * micro-kernel to time. */
                 .can_timing = 0,
+                .params_init = NULL,
         },
         {
                 .name = "layer_norm",
@@ -1529,6 +1782,29 @@ static const op_slot_t k_op_slots[] = {
                 /* the row walk is the only execution path: no separate
                  * micro-kernel to time. */
                 .can_timing = 0,
+                .params_init = NULL,
+        },
+        {
+                .name = "batch_norm",
+                .op = RVCL_OP_BATCH_NORM,
+                .dtypes = k_batch_norm_dtypes,
+                .a_elems = bn_a_elems,
+                .b_elems = pool_none_elems,
+                /* the four stat vectors share the fp32 parameter buffer */
+                .bias_elems = bn_param_elems,
+                .out_elems = bn_out_elems,
+                .golden = batch_norm_golden,
+                .build_desc = batch_norm_build_desc,
+                .pack_setup = batch_norm_pack_setup,
+                .full_range = batch_norm_full_range,
+                .out_width = batch_norm_out_width,
+                .run_dispatch = batch_norm_run_dispatch,
+                .run_named = batch_norm_run_named,
+                /* the per-channel sweep is the only execution path: no
+                 * separate micro-kernel to time. */
+                .can_timing = 0,
+                /* map the variance slice into the sqrt domain */
+                .params_init = batch_norm_params_init,
         },
 };
 

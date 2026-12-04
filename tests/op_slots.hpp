@@ -94,9 +94,17 @@ typedef rvcl_status_t (*op_slot_run_named_fn)(const char *name,
         const void *sb, const float *bias, float *c, int64_t r_m0,
         int64_t r_m1);
 
+/* Optional operator-specific fixup of the rig's fp32 parameter buffer,
+ * applied once after the generic fill and before the golden and pack_setup
+ * read it. NULL leaves the buffer as filled. The row owns the buffer layout,
+ * so a row that needs a constrained domain (a non-negative variance, say)
+ * remaps its own slice here instead of teaching the shared rig an operator
+ * branch. */
+typedef void (*op_slot_params_init_fn)(const rvcl_op_desc_t *od, float *params);
+
 typedef struct {
     /* Corpus directory / CLI operator name ("matmul", "gemv", "conv2d",
-     * "inner_product", "pooling", "layer_norm"). */
+     * "inner_product", "pooling", "layer_norm", "batch_norm"). */
     const char *name;
     rvcl_operation_t op;
     /* Supported test dtypes, RVCL_DTYPE_AUTO-terminated. */
@@ -115,6 +123,9 @@ typedef struct {
     op_slot_run_named_fn run_named;
     /* 1 when the operator has a micro-kernel timing path (bench P/S). */
     int can_timing;
+    /* Optional fixup of the fp32 parameter buffer after the generic fill;
+     * NULL = leave it as filled. */
+    op_slot_params_init_fn params_init;
 } op_slot_t;
 
 /* Lexes the optional params column that follows a case's shape token.

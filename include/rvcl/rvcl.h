@@ -19,6 +19,7 @@
 #ifndef RVCL_H
 #define RVCL_H
 
+#include "rvcl/batch_norm.h"
 #include "rvcl/capability.h"
 #include "rvcl/conv2d.h"
 #include "rvcl/dispatch.h"

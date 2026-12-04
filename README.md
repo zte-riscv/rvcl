@@ -91,7 +91,7 @@ Two cross-cutting contracts stay under host control and invisible to kernels:
 ┌───────────────────────────────────────────────────┐
 │ Operator API  rvcl_matmul / _scaled / rvcl_conv2d │
 │               rvcl_inner_product / rvcl_pooling   │
-│               rvcl_layer_norm                     │
+│               rvcl_layer_norm / rvcl_batch_norm   │
 ├───────────────────────────────────────────────────┤
 │ Dispatch       six-stage filter + cost ordering   │
 ├───────────────────────────────────────────────────┤
@@ -343,7 +343,7 @@ rvcl/
 │   ├── common/          # type, dtype-trait and memory contract implementations
 │   ├── runtime/         # capability / registry / dispatch / cost model / init
 │   │   └── scheduler/   # serial + OpenMP scheduler backends
-│   ├── operators/       # semantic-layer operators (matmul, conv2d, inner_product, pooling, layer_norm)
+│   ├── operators/       # semantic-layer operators (matmul, conv2d, inner_product, pooling, layer_norm, batch_norm)
 │   └── backends/
 │       ├── reference/   # golden implementations (matmul, gemv)
 │       ├── ime/         # f16 matrix-extension GEMM, tile packing, path table
@@ -351,7 +351,7 @@ rvcl/
 │           └── jit/     # xbyak_riscv JIT kernels (f32/f16/fp8/mxfp8/s8u8)
 ├── examples/            # matmul, dispatch, scheduler, matmul_multicore, vendor_kernel
 ├── tests/               # unit + smoke + differential + concurrent + bench
-│   └── inputs/          # declarative shape corpora (matmul/, gemv/, conv2d/, inner_product/, pooling/, layer_norm/)
+│   └── inputs/          # declarative shape corpora (matmul/, gemv/, conv2d/, inner_product/, pooling/, layer_norm/, batch_norm/)
 ├── third_party/         # vendored xbyak_riscv (tag 1.31, BSD-3)
 └── CMakeLists.txt
 ```
@@ -418,7 +418,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. The essentials:
   is enforced by review, not by the compiler.
 - **Public API stability** is tiered: `types.h`, `init.h`, `capability.h`,
   `memory.h`, `scheduler.h`, `matmul.h`, `conv2d.h`, `inner_product.h`,
-  `pooling.h`, `layer_norm.h` are the stable surface and accept
+  `pooling.h`, `layer_norm.h`, `batch_norm.h` are the stable surface and accept
   additive-only changes before v1.0; `kernel.h`, `registry.h` and `dispatch.h`
   are the project-stable kernel ABI, where breaking changes need an RFC and
   maintainer consensus. Any descriptor layout change — even an appended

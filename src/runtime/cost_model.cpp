@@ -232,6 +232,16 @@ RVCL_API uint64_t rvcl_cost_layer_norm_rvv(
     return score(RVCL_COST_ELEM_MATMUL_RVV, RVCL_COST_FP, gain);
 }
 
+RVCL_API uint64_t rvcl_cost_batch_norm_rvv(
+        const rvcl_op_desc_t *desc, const rvcl_capability_t *cap) {
+    /* The batch norm kernel sweeps one channel's elements per vector step,
+     * so it shares the pooling treatment: the matmul-rvv coefficient with a
+     * neutral shape heuristic. */
+    (void)desc;
+    const uint64_t gain = vlen_tier_gain(cap);
+    return score(RVCL_COST_ELEM_MATMUL_RVV, RVCL_COST_FP, gain);
+}
+
 /* ------------------------------------------------------------- public hint
  *
  * The out-of-tree counterpart of the category wrappers: same shape heuristic
