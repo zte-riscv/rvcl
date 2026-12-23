@@ -331,7 +331,8 @@ static void pool_strip_rvv(const rvcl_pooling_desc_t *d, const pool_conv_t *cv,
                 const uint8_t *q = p + (size_t)(kh * d->iw + kw) * cv->elt;
                 const vfloat32m4_t v = pool_load_f32(q, col_stride, is_f32, vl);
                 if (d->alg == RVCL_POOL_MAX) {
-                    acc = __riscv_vfmax_vv_f32m4(acc, v, vl);
+                    const vbool8_t gt = __riscv_vmfgt_vv_f32m4_b8(v, acc, vl);
+                    acc = __riscv_vmerge_vvm_f32m4(acc, v, gt, vl);
                 } else {
                     acc = __riscv_vfadd_vv_f32m4(acc, v, vl);
                 }
